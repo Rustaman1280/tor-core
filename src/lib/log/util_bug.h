@@ -287,8 +287,10 @@ void tor_assertion_failed_(const char *fname, unsigned int line,
                            const char *fmt, ...)
     CHECK_PRINTF(5,6);
 void tor_bug_increment_count_(const char *const func);
+void tor_bug_reset_counter(void);
 size_t tor_bug_get_count(void);
-smartlist_t *tor_bug_get_counts_list(void);
+void tor_bug_for_each_count(void (*callback)(const bug_count_t *, void *),
+                            void *const callback_args);
 void tor_bug_occurred_(const char *fname, unsigned int line,
                        const char *func, const char *expr,
                        int once, const char *fmt, ...)

@@ -32,8 +32,9 @@ subsys_logging_shutdown(void)
 }
 
 static void
-update_metrics_bug_counts(const bug_count_t *const data)
+update_metrics_bug_counts(const bug_count_t *data, void *arg)
 {
+  (void)arg;
   metrics_store_entry_t *sentry = metrics_store_add(
       the_store,
       METRICS_TYPE_COUNTER,
@@ -61,12 +62,7 @@ logging_metrics_get_stores(void)
       0, NULL);
   metrics_store_entry_update(sentry, tor_bug_get_count());
 
-  smartlist_t *bug_counters = tor_bug_get_counts_list();
-  if (bug_counters) {
-    SMARTLIST_FOREACH_BEGIN(bug_counters, bug_count_t *, data) {
-      update_metrics_bug_counts(data);
-    } SMARTLIST_FOREACH_END(data);
-  }
+  tor_bug_for_each_count(update_metrics_bug_counts, NULL);
 
   if (!stores_list) {
     stores_list = smartlist_new();

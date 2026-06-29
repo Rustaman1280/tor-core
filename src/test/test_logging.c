@@ -186,11 +186,28 @@ test_ratelim(void *arg)
   tor_free(msg);
 }
 
+typedef struct {
+  uint64_t foo_count;
+  uint64_t bar_count;
+  int entry_count;
+} bug_tracking_ctx_t;
+
+static void
+collect_bug_count(const bug_count_t *data, void *const arg)
+{
+  bug_tracking_ctx_t *ctx = arg;
+  ctx->entry_count++;
+  if (!strcmp(data->func, "foo")) {
+    ctx->foo_count = data->count;
+  } else if (!strcmp(data->func, "bar")) {
+    ctx->bar_count = data->count;
+  }
+}
+
 static void
 test_bug_tracking(void *arg)
 {
   (void)arg;
-  smartlist_t *counts = NULL;
   size_t total_before = tor_bug_get_count();
 
   /* Manually increment bug counts for fake functions */
@@ -203,30 +220,91 @@ test_bug_tracking(void *arg)
   tt_int_op(total_after, OP_EQ, total_before + 3);
 
   /* Check per-function counts */
-  counts = tor_bug_get_counts_list();
-  tt_assert(counts);
-  tt_int_op(smartlist_len(counts), OP_GE, 2);
-
-  int found_foo = 0;
-  int found_bar = 0;
-
-  SMARTLIST_FOREACH_BEGIN(counts, bug_count_t *, b) {
-    if (!strcmp(b->func, "foo")) {
-      tt_u64_op(b->count, OP_EQ, 2);
-      found_foo = 1;
-
-    } else if (!strcmp(b->func, "bar")) {
-      tt_u64_op(b->count, OP_EQ, 1);
-      found_bar = 1;
-    }
-  } SMARTLIST_FOREACH_END(b);
-
-  tt_assert(found_foo);
-  tt_assert(found_bar);
+  bug_tracking_ctx_t ctx = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx);
+  tt_int_op(ctx.entry_count, OP_GE, 2);
+  tt_u64_op(ctx.foo_count, OP_EQ, 2);
+  tt_u64_op(ctx.bar_count, OP_EQ, 1);
 
   /* Verify cleanup logic */
   tor_bug_free_counter();
-  tt_ptr_op(tor_bug_get_counts_list(), OP_EQ, NULL);
+  bug_tracking_ctx_t ctx_after = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx_after);
+  tt_int_op(ctx_after.entry_count, OP_EQ, 0);
+
+ done:
+  ;
+}
+
+static void
+test_bug_reset_counter(void *arg)
+{
+  (void)arg;
+
+  size_t total_before = tor_bug_get_count();
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("bar");
+
+  /* Verify expected state before reset */
+  tt_int_op(tor_bug_get_count(), OP_EQ, total_before + 3);
+  bug_tracking_ctx_t ctx_before = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx_before);
+  tt_int_op(ctx_before.entry_count, OP_EQ, 2);
+  tt_u64_op(ctx_before.foo_count, OP_EQ, 2);
+  tt_u64_op(ctx_before.bar_count, OP_EQ, 1);
+
+  tor_bug_reset_counter();
+
+  /* Verify atomic was zeroed */
+  tt_int_op(tor_bug_get_count(), OP_EQ, 0);
+
+  /* Verify entries were cleared */
+  bug_tracking_ctx_t ctx = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx);
+  tt_int_op(ctx.entry_count, OP_EQ, 0);
+
+  /* Verify tracking continues after reset */
+  tor_bug_increment_count_("foo");
+  tt_int_op(tor_bug_get_count(), OP_EQ, 1);
+  bug_tracking_ctx_t ctx_after = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx_after);
+  tt_int_op(ctx_after.entry_count, OP_EQ, 1);
+  tt_u64_op(ctx_after.foo_count, OP_EQ, 1);
+
+ done:
+  ;
+}
+
+static void
+test_bug_free_counter(void *arg)
+{
+  (void)arg;
+
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("foo");
+  size_t count_before = tor_bug_get_count();
+
+  /* Verify expected state before free */
+  bug_tracking_ctx_t ctx_before = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx_before);
+  tt_int_op(ctx_before.entry_count, OP_EQ, 1);
+  tt_u64_op(ctx_before.foo_count, OP_EQ, 2);
+
+  tor_bug_free_counter();
+
+  /* Verify atomic was NOT reset */
+  tt_int_op(tor_bug_get_count(), OP_EQ, count_before);
+
+  /* Verify the sequential post-free path is safe: the mutex stays alive after
+   * free so the NULL guard in tor_bug_increment_count_ is reachable. This does
+   * not test concurrent access, but it does validate that the NULL guard on
+   * bug_counts is honored and per-function tracking stops cleanly. */
+  tor_bug_increment_count_("foo");
+  tt_int_op(tor_bug_get_count(), OP_EQ, count_before + 1);
+  bug_tracking_ctx_t ctx = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx);
+  tt_int_op(ctx.entry_count, OP_EQ, 0);
 
  done:
   ;
@@ -241,10 +319,9 @@ test_bug_metrics(void *arg)
   smartlist_t *entries = NULL;
 
   /* Ensure a clean state */
-  tor_bug_free_counter();
+  tor_bug_reset_counter();
 
-  /* Initialize counters and add some bugs */
-  tor_bug_init_counter();
+  /* Add some bugs */
   tor_bug_increment_count_("foo");
   tor_bug_increment_count_("foo");
   tor_bug_increment_count_("bar");
@@ -291,6 +368,8 @@ struct testcase_t logging_tests[] = {
   { "sigsafe_err", test_sigsafe_err, TT_FORK, NULL, NULL },
   { "ratelim", test_ratelim, 0, NULL, NULL },
   { "bug_tracking", test_bug_tracking, TT_FORK, NULL, NULL },
+  { "bug_reset_counter", test_bug_reset_counter, TT_FORK, NULL, NULL },
+  { "bug_free_counter", test_bug_free_counter, TT_FORK, NULL, NULL },
   { "bug_metrics", test_bug_metrics, TT_FORK, NULL, NULL },
   END_OF_TESTCASES
 };

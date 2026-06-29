@@ -111,29 +111,52 @@ tor_bug_init_counter(void)
   if (!tor_counter_initialized) {
     atomic_counter_init(&total_bug_reached);
     tor_mutex_init_nonrecursive(&bug_counter_mutex);
-    bug_counts = smartlist_new();
     tor_counter_initialized = 1;
+  }
+
+  if (!bug_counts) {
+    bug_counts = smartlist_new();
   }
 }
 
-void
-tor_bug_free_counter(void)
+/* Free all entries in bug_counts. Caller must hold bug_counter_mutex. */
+static void
+bug_counts_clear_(void)
 {
-  if (!bug_counts) {
-    return;
-  }
-
-  tor_mutex_acquire(&bug_counter_mutex);
   SMARTLIST_FOREACH_BEGIN(bug_counts, bug_count_t *, data)
   {
     tor_free(data->func);
     tor_free(data);
   }
   SMARTLIST_FOREACH_END(data);
+  smartlist_clear(bug_counts);
+}
+
+void
+tor_bug_reset_counter(void)
+{
+  tor_mutex_acquire(&bug_counter_mutex);
+  if (!bug_counts) {
+    tor_mutex_release(&bug_counter_mutex);
+    return;
+  }
+  bug_counts_clear_();
+  atomic_counter_exchange(&total_bug_reached, 0);
+  tor_mutex_release(&bug_counter_mutex);
+}
+
+void
+tor_bug_free_counter(void)
+{
+  tor_mutex_acquire(&bug_counter_mutex);
+  if (!bug_counts) {
+    tor_mutex_release(&bug_counter_mutex);
+    return;
+  }
+  bug_counts_clear_();
   smartlist_free(bug_counts);
   bug_counts = NULL;
   tor_mutex_release(&bug_counter_mutex);
-  tor_counter_initialized = 0;
 }
 
 /** Helper to update BUG count in metrics. */
@@ -147,7 +170,13 @@ tor_bug_increment_count_(const char *const func)
   }
 
   int found = 0;
+
   tor_mutex_acquire(&bug_counter_mutex);
+  if (!bug_counts) {
+    tor_mutex_release(&bug_counter_mutex);
+    return;
+  }
+
   SMARTLIST_FOREACH_BEGIN(bug_counts, bug_count_t *, data)
   {
     if (!strcmp(data->func, func)) {
@@ -174,10 +203,24 @@ tor_bug_get_count(void)
   return atomic_counter_get(&total_bug_reached);
 }
 
-smartlist_t *
-tor_bug_get_counts_list(void)
+/** Iterate over per-function bug counts, invoking fn for each entry.
+ * Holds the bug counter mutex for the duration to avoid exposing it
+ * to callers. */
+void
+tor_bug_for_each_count(void (*callback)(const bug_count_t *, void *),
+                       void *const callback_args)
 {
-  return bug_counts;
+  tor_mutex_acquire(&bug_counter_mutex);
+
+  if (!bug_counts) {
+    tor_mutex_release(&bug_counter_mutex);
+    return;
+  }
+  SMARTLIST_FOREACH_BEGIN(bug_counts, bug_count_t *, data) {
+    callback(data, callback_args);
+  } SMARTLIST_FOREACH_END(data);
+
+  tor_mutex_release(&bug_counter_mutex);
 }
 
 /** Helper for tor_assert_nonfatal: report the assertion failure. */

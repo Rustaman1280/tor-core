@@ -332,21 +332,23 @@ test_bug_metrics(void *arg)
   tt_int_op(smartlist_len(stores), OP_EQ, 1);
   store = smartlist_get(stores, 0);
 
-  /* Find the bug metric entries */
+  /* Check the global total series */
   entries = metrics_store_get_all(store, "tor_bug_reached_count");
   tt_assert(entries);
-  tt_int_op(smartlist_len(entries), OP_EQ, 3);
+  tt_int_op(smartlist_len(entries), OP_EQ, 1);
+  tt_int_op(metrics_store_entry_get_value(smartlist_get(entries, 0)),
+            OP_EQ, 3);
 
-  int found_global = 0;
+  /* Check the per-function series */
+  entries = metrics_store_get_all(store, "tor_bug_reached_function_count");
+  tt_assert(entries);
+  tt_int_op(smartlist_len(entries), OP_EQ, 2);
+
   int found_foo = 0;
   int found_bar = 0;
 
   SMARTLIST_FOREACH_BEGIN(entries, metrics_store_entry_t *, entry) {
-    if (smartlist_len(entry->labels) == 0) {
-      /* Global total */
-      tt_int_op(metrics_store_entry_get_value(entry), OP_EQ, 3);
-      found_global = 1;
-    } else if (metrics_store_entry_has_label(entry, "function=\"foo\"")) {
+    if (metrics_store_entry_has_label(entry, "function=\"foo\"")) {
       tt_int_op(metrics_store_entry_get_value(entry), OP_EQ, 2);
       found_foo = 1;
     } else if (metrics_store_entry_has_label(entry, "function=\"bar\"")) {
@@ -355,7 +357,6 @@ test_bug_metrics(void *arg)
     }
   } SMARTLIST_FOREACH_END(entry);
 
-  tt_assert(found_global);
   tt_assert(found_foo);
   tt_assert(found_bar);
 

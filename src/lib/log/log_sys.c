@@ -38,8 +38,8 @@ update_metrics_bug_counts(const bug_count_t *data, void *arg)
   metrics_store_entry_t *sentry = metrics_store_add(
       the_store,
       METRICS_TYPE_COUNTER,
-      METRICS_NAME(bug_reached_count),
-      "Total number of BUG() and similar assertion reached",
+      METRICS_NAME(bug_reached_function_count),
+      "Total number of BUG() and similar assertion reached, by function",
       0, NULL);
 
   metrics_store_entry_add_label(sentry,

@@ -2034,6 +2034,8 @@ if test "$tor_cv_uint8_uchar" = "no"; then
   AC_MSG_ERROR([We assume that uint8_t is the same type as unsigned char, but your compiler disagrees.])
 fi
 
+TOR_MALLOC_LIBS=
+
 AC_ARG_WITH(tcmalloc,
 AS_HELP_STRING(--with-tcmalloc, [use tcmalloc memory allocation library. Deprecated; see --with-malloc]))
 
@@ -2066,7 +2068,7 @@ AS_CASE([$malloc],
       fi
 
       CFLAGS="$CFLAGS $TCMALLOC_CFLAGS -DTOR_WITH_TCMALLOC=1"
-      LIBS="$TCMALLOC_LIBS $LIBS"
+      TOR_MALLOC_LIBS="$TCMALLOC_LIBS"
   ],
 
   [jemalloc], [
@@ -2080,7 +2082,7 @@ AS_CASE([$malloc],
       fi
 
       CFLAGS="$CFLAGS $JEMALLOC_CFLAGS -DTOR_WITH_JEMALLOC=1"
-      LIBS="$JEMALLOC_LIBS $LIBS"
+      TOR_MALLOC_LIBS="$JEMALLOC_LIBS"
       using_custom_malloc=yes
   ],
 
@@ -2096,6 +2098,12 @@ AS_CASE([$malloc],
 
   [AC_MSG_ERROR([--with-malloc=`$with_malloc' not supported, see --help])
 ])
+
+if test -n "$TOR_MALLOC_LIBS"; then
+  LIBS="$TOR_MALLOC_LIBS $LIBS"
+fi
+
+AC_SUBST(TOR_MALLOC_LIBS)
 
 AM_CONDITIONAL(USE_OPENBSD_MALLOC, test "x$enable_openbsd_malloc" = "xyes")
 

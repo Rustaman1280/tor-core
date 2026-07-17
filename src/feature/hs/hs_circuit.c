@@ -925,10 +925,10 @@ enqueue_rend_request(const hs_service_t *service, hs_service_intro_point_t *ip,
 /* Public API */
 /* ========== */
 
-/** Setup on the given circuit congestion control with the given parameters.
+/** Set up circuit congestion control with the given parameters.
  *
- * This function assumes that congestion control is enabled on the network and
- * so it is the caller responsability to make sure of it. */
+ * This function assumes that congestion control is enabled on the network;
+ * it is the caller's responsibility to make sure of it. */
 void
 hs_circ_setup_congestion_control(origin_circuit_t *origin_circ,
                                  uint8_t sendme_inc, bool is_single_onion)
@@ -944,7 +944,7 @@ hs_circ_setup_congestion_control(origin_circuit_t *origin_circ,
   circ_params.cc_enabled = true;
   circ_params.sendme_inc_cells = sendme_inc;
 
-  /* It is setup on the circuit in order to indicate that congestion control is
+  /* Indicate on the circuit that congestion control is
    * enabled. It will be transferred to the RP crypt_path_t once the handshake
    * is finalized in finalize_rend_circuit() for both client and service
    * because the final hop is not available until then. */
@@ -961,7 +961,7 @@ hs_circ_setup_congestion_control(origin_circuit_t *origin_circ,
 }
 
 /** Return an introduction point circuit matching the given intro point object.
- * NULL is returned is no such circuit can be found. */
+ * Return NULL if no such circuit can be found. */
 origin_circuit_t *
 hs_circ_service_get_intro_circ(const hs_service_intro_point_t *ip)
 {
@@ -971,8 +971,8 @@ hs_circ_service_get_intro_circ(const hs_service_intro_point_t *ip)
 }
 
 /** Return an introduction point established circuit matching the given intro
- * point object. The circuit purpose has to be CIRCUIT_PURPOSE_S_INTRO. NULL
- * is returned is no such circuit can be found. */
+ * point object. The circuit purpose has to be CIRCUIT_PURPOSE_S_INTRO. Return
+ * NULL if no such circuit can be found. */
 origin_circuit_t *
 hs_circ_service_get_established_intro_circ(const hs_service_intro_point_t *ip)
 {
@@ -1476,6 +1476,14 @@ hs_circ_send_introduce1(origin_circuit_t *intro_circ,
     goto close;
   }
 
+  if (BUG(fast_mem_is_zero((char *)rend_circ->hs_ident->rendezvous_cookie,
+                           HS_REND_COOKIE_LEN))) {
+    /* make sure we aren't somehow sending an intro cell without
+     * initializing the rendezvous cookie. this is defense-in-depth for
+     * bugs like #41297. */
+    goto close;
+  }
+
   /* Set the PoW solution if any. */
   intro1_data.pow_solution = pow_solution;
 
@@ -1498,7 +1506,9 @@ hs_circ_send_introduce1(origin_circuit_t *intro_circ,
   /* From the introduce1 data object, this will encode the INTRODUCE1 cell
    * into payload which is then ready to be sent as is. */
   payload_len = hs_cell_build_introduce1(&intro1_data, payload);
-  if (BUG(payload_len < 0)) {
+  if (payload_len < 0) {
+    log_fn(LOG_PROTOCOL_WARN, LD_REND,
+           "Problem building introduce1 cell. Closing circuit.");
     goto close;
   }
 
@@ -1568,6 +1578,10 @@ hs_circ_send_establish_rendezvous(origin_circuit_t *circ)
     memwipe(cell, 0, cell_len);
     goto err;
   }
+
+  /* Record that we sent the cell, so we can make sure our state is as
+   * expected. */
+  circ->hs_ident->sent_establish_rendezvous = 1;
 
   memwipe(cell, 0, cell_len);
   return 0;

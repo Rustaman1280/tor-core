@@ -2205,7 +2205,7 @@ connection_ap_handshake_rewrite_and_attach(entry_connection_t *conn,
       /* Whoops; this one is stale.  It must have gotten added earlier?
        * (Probably this is not possible, since AllowDotExit no longer
        * exists.) */
-      log_warn(LD_APP,"Stale automapped address for '%s.exit'. Refusing.",
+      log_warn(LD_APP,"Stale automapped address for '%s.$fp.exit'. Refusing.",
                safe_str_client(socks->address));
       control_event_client_status(LOG_WARN, "SOCKS_BAD_HOSTNAME HOSTNAME=%s",
                                   escaped(socks->address));
@@ -2219,7 +2219,7 @@ connection_ap_handshake_rewrite_and_attach(entry_connection_t *conn,
     if (exit_source == ADDRMAPSRC_DNS || exit_source == ADDRMAPSRC_NONE) {
       /* It shouldn't be possible to get a .exit address from any of these
        * sources. */
-      log_warn(LD_BUG,"Address '%s.exit', with impossible source for the "
+      log_warn(LD_BUG,"Address '%s.$fp.exit', with impossible source for the "
                ".exit part. Refusing.",
                safe_str_client(socks->address));
       control_event_client_status(LOG_WARN, "SOCKS_BAD_HOSTNAME HOSTNAME=%s",
@@ -2272,7 +2272,7 @@ connection_ap_handshake_rewrite_and_attach(entry_connection_t *conn,
     /* Now make sure that the chosen exit exists... */
     if (!node) {
       log_warn(LD_APP,
-               "Unrecognized relay in exit address '%s.exit'. Refusing.",
+               "Unrecognized relay in exit address '%s.$fp.exit'. Refusing.",
                safe_str_client(socks->address));
       connection_mark_unattached_ap(conn, END_STREAM_REASON_TORPROTOCOL);
       return -1;
@@ -2280,7 +2280,7 @@ connection_ap_handshake_rewrite_and_attach(entry_connection_t *conn,
     /* ...and make sure that it isn't excluded. */
     if (routerset_contains_node(excludeset, node)) {
       log_warn(LD_APP,
-               "Excluded relay in exit address '%s.exit'. Refusing.",
+               "Excluded relay in exit address '%s.$fp.exit'. Refusing.",
                safe_str_client(socks->address));
       connection_mark_unattached_ap(conn, END_STREAM_REASON_TORPROTOCOL);
       return -1;
@@ -3057,7 +3057,7 @@ host_header_is_localhost(const char *host_value)
   return result;
 }
 
-/** Return true if the Proxy-Authorization header  present in 'auth'
+/** Return true if the Proxy-Authorization header present in <b>auth</b>
  * isn't using the "modern" format introduced by proposal 365,
  * with "basic" auth and username "tor". */
 STATIC bool
@@ -3215,7 +3215,7 @@ connection_ap_process_http_connect(entry_connection_t *conn)
       // We need to cram both of these headers into a single
       // password field.  Using a delimiter like this is a bit ugly,
       // but the only ones who can confuse it are the applications,
-      // whom we are trusting get their own isolation right.
+      // whom we are trusting to get their own isolation right.
       const char DELIM[] = "\x01\xff\x01\xff";
       tor_asprintf(&socks->password,
                    "%s%s%s",
@@ -4037,7 +4037,7 @@ begin_cell_parse(const relay_msg_t *msg, begin_cell_t *bcell,
     *end_reason_out = END_STREAM_REASON_TORPROTOCOL;
     return -1;
   }
-  if (body + msg->length >= nul + 4)
+  if (body + msg->length > nul + 4)
     bcell->flags = ntohl(get_uint32(nul+1));
 
   return 0;
@@ -4223,6 +4223,7 @@ connection_exit_begin_conn(const relay_msg_t *msg, circuit_t *circ)
     }
   } else if (msg->command == RELAY_COMMAND_BEGIN_DIR) {
     if (!directory_permits_begindir_requests(options) ||
+        CIRCUIT_IS_CONFLUX(circ) || /* Cannot be used for dir streams */
         circ->purpose != CIRCUIT_PURPOSE_OR) {
       relay_send_end_cell_from_edge(msg->stream_id, circ,
                                     END_STREAM_REASON_NOTDIRECTORY,
@@ -4707,6 +4708,13 @@ connection_exit_connect_dir(edge_connection_t *exitconn)
   /* link exitconn to circ, now that we know we can use it. */
   exitconn->next_stream = circ->n_streams;
   circ->n_streams = exitconn;
+  /* Conflux is not supported for directory streams, but if we *do* get here
+   * with a conflux circuit, we need to keep our lists are coherent. This BUG()
+   * condition is actually guarded against in connection_exit_begin_conn(),
+   * but the maze is powerful and contains many roving minotaurs */
+  if (BUG(CIRCUIT_IS_CONFLUX(TO_CIRCUIT(circ)))) {
+    conflux_update_n_streams(circ, exitconn);
+  }
 
   if (connection_add(TO_CONN(dirconn))<0) {
     connection_edge_end(exitconn, END_STREAM_REASON_RESOURCELIMIT);

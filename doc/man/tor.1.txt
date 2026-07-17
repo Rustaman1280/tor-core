@@ -178,6 +178,12 @@ The following options in this section are only recognized on the
     See https://community.torproject.org/relay/setup/post-install/family-ids/
     for more information.
 
+[[opt-keygen-onion]] **`--keygen-onion`** __filename__::
+    Generate a new Curve25519 Onion key in __filename__. This command can be
+    used together with ManualOnionKeyRotation for relay operators interested in
+    manually rotating their Onion keys. This command overwrites these files if they
+    already exist.
+
 **`--passphrase-fd`** __FILEDES__::
     File descriptor to read the passphrase from.  Note that unlike with the
     tor-gencert program, the entire file contents are read and used as
@@ -2445,6 +2451,13 @@ is non-zero):
     setting for DataDirectoryGroupReadable when the KeyDirectory is the
     same as the DataDirectory, and 0 otherwise. (Default: auto)
 
+[[ManualOnionKeyRotation]] **ManualOnionKeyRotation** **0**|**1**:
+    Force Tor to not rotate or expire its Curve25519
+    Onion Keys. This feature should only be used by people
+    experimenting with stateless relays or bridge
+    infrastructure where multiple Tor instances share the
+    same keys (Default: 0)
+
 [[MainloopStats]] **MainloopStats** **0**|**1**::
     Log main loop statistics every **HeartbeatPeriod** seconds. This is a log
     level __notice__ message designed to help developers instrumenting Tor's
@@ -4025,6 +4038,11 @@ __DataDirectory__/**`control_auth_cookie`**::
     cookie authentication with the controller. Location can be overridden by
     the `CookieAuthFile` configuration option. Regenerated on startup. See
     control-spec.txt in https://spec.torproject.org/[torspec] for details.
+
+__DataDirectory__/**`pt_state`**::
+    Directory used by Tor's pluggable transport tools (client and server)
+    to store persistent state across restarts. Its contents are managed by
+    the transport implementations and should be considered opaque.
 
 __DataDirectory__/**`lock`**::
     This file is used to prevent two Tor instances from using the same data

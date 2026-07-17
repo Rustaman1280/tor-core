@@ -623,6 +623,10 @@ struct or_options_t {
   int SbwsExit;
 
   int RephistTrackTime; /**< How many seconds do we keep rephist info? */
+
+  /** Boolean: Does the operator want to manually rotate their Onion Keys? */
+  int ManualOnionKeyRotation;
+
   /** Should we always fetch our dir info on the mirror schedule (which
    * means directly from the authorities) no matter our other config? */
   int FetchDirInfoEarly;
@@ -742,7 +746,7 @@ struct or_options_t {
 
   /** If true, always use the compiled hash implementation. If false, always
    * the interpreter. Default of "auto" allows a dynamic fallback from
-   * copmiler to interpreter. */
+   * compiler to interpreter. */
   int CompiledProofOfWorkHash;
 
   /** If true, the tor client will use conflux for its general purpose

@@ -183,7 +183,9 @@ check_created_cell(const created_cell_t *cell)
       return -1;
     break;
   case CELL_CREATED2:
-    if (cell->handshake_len > MAX_CREATED_LEN)
+    /* Need to remove 2 bytes because first 2 bytes of the payload is the
+     * handshake_len value and then the payload. */
+    if (cell->handshake_len > (RELAY_PAYLOAD_SIZE_MAX - 2))
       return -1;
     break;
   }
@@ -401,7 +403,7 @@ check_extended_cell(const extended_cell_t *cell)
 }
 
 /** Parse an EXTENDED or EXTENDED2 cell (according to <b>command</b>) from the
- * <b>payload_length</b> bytes of <b>payload</b> into <b>cell_out</b>. Return
+ * <b>payload_len</b> bytes of <b>payload</b> into <b>cell_out</b>. Return
  * 0 on success, -1 on failure. */
 int
 extended_cell_parse(extended_cell_t *cell_out,
@@ -420,6 +422,10 @@ extended_cell_parse(extended_cell_t *cell_out,
     return -1;
   case RELAY_COMMAND_EXTENDED2:
     {
+      if (payload_len < 2) {
+        // Prevent underflow below.
+        return -1;
+      }
       cell_out->cell_type = RELAY_COMMAND_EXTENDED2;
       cell_out->created_cell.cell_type = CELL_CREATED2;
       cell_out->created_cell.handshake_len = ntohs(get_uint16(payload));
@@ -660,8 +666,11 @@ extended_cell_format(uint8_t *command_out, uint16_t *len_out,
       *command_out = RELAY_COMMAND_EXTENDED2;
       *len_out = 2 + cell_in->created_cell.handshake_len;
       set_uint16(payload_out, htons(cell_in->created_cell.handshake_len));
-      if (cell_in->created_cell.handshake_len > MAX_CREATED_LEN)
+      /* We are about to write the handshake payload into the cell which is
+       * RELAY_PAYLOAD_SIZE_MAX minus the two bytes of the HLEN value. */
+      if (cell_in->created_cell.handshake_len > (RELAY_PAYLOAD_SIZE_MAX - 2)) {
         return -1;
+      }
       memcpy(payload_out+2, cell_in->created_cell.reply,
              cell_in->created_cell.handshake_len);
     }

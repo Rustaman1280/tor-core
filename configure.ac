@@ -4,7 +4,7 @@ dnl Copyright (c) 2007-2019, The Tor Project, Inc.
 dnl See LICENSE for licensing information
 
 AC_PREREQ([2.63])
-AC_INIT([tor],[0.4.9.3-alpha-dev])
+AC_INIT([tor],[0.5.0.0-alpha-dev])
 AC_CONFIG_SRCDIR([src/app/main/tor_main.c])
 AC_CONFIG_MACRO_DIR([m4])
 
@@ -18,7 +18,7 @@ AC_DEFINE_UNQUOTED([CONFIG_FLAGS], ["$configure_flags"], [Flags passed to config
 # version number changes.  Tor uses it to make sure that it
 # only shuts down for missing "required protocols" when those protocols
 # are listed as required by a consensus after this date.
-AC_DEFINE(APPROX_RELEASE_DATE, ["2025-09-16"], # for 0.4.9.3-alpha-dev
+AC_DEFINE(APPROX_RELEASE_DATE, ["2026-02-12"], # for 0.5.0.0-alpha-dev
           [Approximate date when this software was released. (Updated when the version changes.)])
 
 # "foreign" means we don't follow GNU package layout standards
@@ -1071,6 +1071,16 @@ dnl Tor currently uses a number of APIs that are deprecated in OpenSSL 3.0.0
 dnl and later.  We want to migrate away from them, but that will be a lot of
 dnl work. (See ticket tor#40166.)  For now, we disable the deprecation
 dnl warnings.
+
+dnl --- Check for OpenSSL engine header ---
+AC_CHECK_HEADERS([openssl/engine.h], [],
+  [AC_MSG_ERROR([Missing required header openssl/engine.h.
+
+On Debian/Ubuntu install:   libssl-dev
+On Fedora/RHEL install:     openssl-devel-engine
+
+Then re-run configure.])])
+
 
 AC_MSG_CHECKING([for OpenSSL implementation])
 AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[

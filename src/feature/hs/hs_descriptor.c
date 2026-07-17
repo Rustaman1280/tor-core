@@ -165,9 +165,9 @@ static token_rule_t hs_desc_intro_point_v3_token_table[] = {
   T1N(str_ip_onion_key, R3_INTRO_ONION_KEY, GE(2), OBJ_OK),
   T1(str_ip_auth_key, R3_INTRO_AUTH_KEY, NO_ARGS, NEED_OBJ),
   T1(str_ip_enc_key, R3_INTRO_ENC_KEY, GE(2), OBJ_OK),
-  T1(str_ip_enc_key_cert, R3_INTRO_ENC_KEY_CERT, ARGS, OBJ_OK),
+  T1(str_ip_enc_key_cert, R3_INTRO_ENC_KEY_CERT, ARGS, NEED_OBJ),
   T01(str_ip_legacy_key, R3_INTRO_LEGACY_KEY, ARGS, NEED_KEY_1024),
-  T01(str_ip_legacy_key_cert, R3_INTRO_LEGACY_KEY_CERT, ARGS, OBJ_OK),
+  T01(str_ip_legacy_key_cert, R3_INTRO_LEGACY_KEY_CERT, ARGS, NEED_OBJ),
   END_OF_TABLE
 };
 
@@ -1465,8 +1465,7 @@ build_descriptor_cookie_keys(const hs_subcredential_t *subcredential,
 /** Decrypt the descriptor cookie given the descriptor, the auth client,
  * and the client secret key. On success, return 0 and a newly allocated
  * descriptor cookie descriptor_cookie_out. On error or if the client id
- * is invalid, return -1 and descriptor_cookie_out is set to
- * NULL. */
+ * is invalid, return -1 and set descriptor_cookie_out to NULL. */
 static int
 decrypt_descriptor_cookie(const hs_descriptor_t *desc,
                           const hs_desc_authorized_client_t *client,
@@ -1503,7 +1502,7 @@ decrypt_descriptor_cookie(const hs_descriptor_t *desc,
                              &keystream);
   tor_assert(keystream_length > 0);
 
-  /* If the client id of auth client is not the same as the calculcated
+  /* If the client id of auth client is not the same as the calculated
    * client id, it means that this auth client is invalid according to the
    * client secret key client_auth_sk. */
   if (tor_memneq(client->client_id, keystream, HS_DESC_CLIENT_ID_LEN)) {

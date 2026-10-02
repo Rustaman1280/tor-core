@@ -6,6 +6,9 @@
 #include "orconfig.h"
 #include <math.h>
 
+#define ENTRYNODES_PRIVATE
+#define CONNECTION_PRIVATE
+#define MAINLOOP_PRIVATE
 #define BWAUTH_PRIVATE
 #define CONFIG_PRIVATE
 #define CONTROL_GETINFO_PRIVATE
@@ -27,9 +30,21 @@
 #define VOTEFLAGS_PRIVATE
 
 #include "core/or/or.h"
+
+#include "lib/buf/buffers.h"
+#include "lib/time/compat_time.h"
+#include "feature/dirclient/download_status_st.h"
+#include "feature/dirclient/dir_server_st.h"
+#include "feature/dircommon/dir_connection_st.h"
+#include "feature/nodelist/node_st.h"
+#include "feature/dirauth/shared_random.h"
+#include "test/test_helpers.h"
+
 #include "app/config/config.h"
 #include "lib/confmgt/confmgt.h"
 #include "core/mainloop/connection.h"
+#include "core/mainloop/mainloop.h"
+#include "feature/nodelist/nodelist.h"
 #include "core/or/relay.h"
 #include "core/or/protover.h"
 #include "core/or/versions.h"
@@ -5467,7 +5482,7 @@ test_dir_should_not_init_request_to_ourselves(void *data)
   crypto_pk_t *key = pk_generate(2);
   (void) data;
 
-  MOCK(directory_initiate_request,
+  MOCK(directory_initiate_request_impl,
        dir_tests_directory_initiate_request);
 
   clear_dir_servers();
@@ -5491,7 +5506,7 @@ test_dir_should_not_init_request_to_ourselves(void *data)
   tt_int_op(dir_tests_directory_initiate_request_called, OP_EQ, 0);
 
   done:
-    UNMOCK(directory_initiate_request);
+    UNMOCK(directory_initiate_request_impl);
     clear_dir_servers();
     routerlist_free_all();
     crypto_pk_free(key);
@@ -5505,7 +5520,7 @@ test_dir_should_not_init_request_to_dir_auths_without_v3_info(void *data)
                                 | MICRODESC_DIRINFO;
   (void) data;
 
-  MOCK(directory_initiate_request,
+  MOCK(directory_initiate_request_impl,
        dir_tests_directory_initiate_request);
 
   clear_dir_servers();
@@ -5524,7 +5539,7 @@ test_dir_should_not_init_request_to_dir_auths_without_v3_info(void *data)
   tt_int_op(dir_tests_directory_initiate_request_called, OP_EQ, 0);
 
   done:
-    UNMOCK(directory_initiate_request);
+    UNMOCK(directory_initiate_request_impl);
     clear_dir_servers();
     routerlist_free_all();
 }
@@ -5535,7 +5550,7 @@ test_dir_should_init_request_to_dir_auths(void *data)
   dir_server_t *ds = NULL;
   (void) data;
 
-  MOCK(directory_initiate_request,
+  MOCK(directory_initiate_request_impl,
        dir_tests_directory_initiate_request);
 
   clear_dir_servers();
@@ -5554,7 +5569,7 @@ test_dir_should_init_request_to_dir_auths(void *data)
   tt_int_op(dir_tests_directory_initiate_request_called, OP_EQ, 2);
 
   done:
-    UNMOCK(directory_initiate_request);
+    UNMOCK(directory_initiate_request_impl);
     clear_dir_servers();
     routerlist_free_all();
 }
@@ -7432,7 +7447,224 @@ test_dir_parse_family_cert(void *arg)
   { #name "_" arg, test_dir_##name, (flags), &passthrough_setup, (void*) arg }
 #endif /* !defined(COCCI) */
 
+static authority_cert_t *consensus_retry_cert;
+static authority_cert_t *
+consensus_retry_authority_cert(void)
+{
+  return consensus_retry_cert;
+}
+
+static void
+test_dir_consensus_retry_scheduler(void *arg)
+{
+  const struct testcase_t *testcase = arg;
+  const bool spare_response = testcase->setup_data != NULL;
+  void *dispatcher = dir_test_setup_connections();
+  or_options_t *options = get_options_mutable();
+  options->UseEntryGuards = 1;
+  options->UseMicrodescriptors = 1;
+  options->NumPrimaryGuards = 2;
+  options->NumDirectoryGuards = 2;
+  options->PathBiasDropGuards = 0;
+  guard_selection_t *gs = get_guard_selection_info();
+  entry_guard_t *attempted[3] = { NULL, NULL };
+  circuit_guard_state_t *traffic = NULL;
+  const node_t *node = NULL;
+  char *consensus = NULL;
+  tor_addr_t addr;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  MOCK(directory_initiate_request_impl, dir_test_consensus_request);
+  MOCK(node_get_mutable_by_id, guard_test_mutable_node);
+  MOCK(networkstatus_get_latest_consensus_by_flavor,
+       guard_test_latest_consensus);
+  MOCK(router_have_minimum_dir_info, dir_test_have_minimum_info);
+  dir_test_consensus_launches = 0;
+  dir_test_consensus_conn = NULL;
+  const time_t start = time(NULL);
+  guard_test_consensus->fresh_until = start - 60;
+  guard_test_consensus->routerstatus_list = smartlist_new();
+  consensus_retry_cert = authority_cert_parse_from_string(AUTHORITY_CERT_1,
+                                             strlen(AUTHORITY_CERT_1), NULL);
+  tt_assert(consensus_retry_cert);
+  UNMOCK(networkstatus_get_reasonably_live_consensus);
+  UNMOCK(networkstatus_get_latest_consensus_by_flavor);
+  MOCK(get_my_v3_authority_cert, consensus_retry_authority_cert);
+  sr_init(0);
+  UNMOCK(get_my_v3_authority_cert);
+  /* Fixture vote times begin at now+1000. Make this consensus valid after
+   * the cached one but fresh when the mirror returns it at t+700. */
+  dir_common_construct_consensus(&consensus, start - 1100);
+  MOCK(networkstatus_get_reasonably_live_consensus,
+       guard_test_live_consensus);
+  MOCK(networkstatus_get_latest_consensus_by_flavor,
+       guard_test_latest_consensus);
+  tt_assert(consensus);
+  entry_guards_update_primary(gs);
+  const int n_sampled = smartlist_len(gs->sampled_entry_guards);
+  tt_int_op(entry_guard_pick_for_circuit(gs, GUARD_USAGE_TRAFFIC, NULL,
+                                       &node, &traffic), OP_EQ, 0);
+  entry_guard_succeeded(&traffic);
+  clear_dir_servers();
+  for (int i = 0; i < 2; ++i) {
+    tor_addr_parse(&addr, i ? "192.0.2.2" : "192.0.2.1");
+    dir_server_add(fallback_dir_server_new(&addr, 80, 9001, NULL,
+                         i ? "another mirror id!!!" : node->identity, 1));
+  }
+  networkstatus_reset_download_failures();
+  download_status_t *dl = networkstatus_get_dl_status_by_flavor_running(
+                                                    usable_consensus_flavor());
+  const char *responses[] = {
+    "Not HTTP\r\n\r\nx",
+    "HTTP/1.0 503 Busy\r\nContent-Length: 0\r\n\r\n",
+    "HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\ninvalid"
+  };
+  for (unsigned i = 0; i < ARRAY_LENGTH(responses); ++i) {
+    time_t now = MAX(start, dl->next_attempt_at);
+    tt_i64_op(now - start, OP_LT, 600);
+    update_approx_time(now);
+    monotime_coarse_set_mock_time_nsec((now - start + UINT64_C(1)) *
+                                     1000000000);
+    update_networkstatus_downloads(now);
+    tt_assert(dir_test_consensus_conn);
+    tt_int_op(dir_test_consensus_launches, OP_EQ, i + 1);
+    tt_assert(dir_test_consensus_conn->guard_state);
+    attempted[i] = entry_guard_handle_get(
+                                dir_test_consensus_conn->guard_state->guard);
+    for (unsigned j = 0; j < i; ++j)
+      tt_ptr_op(attempted[j], OP_NE, attempted[i]);
+    tt_int_op(attempted[i]->is_primary, OP_EQ, i < 2);
+    entry_guard_dir_succeeded(dir_test_consensus_conn->guard_state);
+    /* Pending requests continue to enforce the existing concurrency gate. */
+    update_networkstatus_downloads(now);
+    tt_int_op(dir_test_consensus_launches, OP_EQ, i + 1);
+    options->DisableNetwork = 1; /* defer synchronous rescheduling */
+    if (responses[i]) {
+      buf_add(dir_test_consensus_conn->base_.inbuf, responses[i],
+              strlen(responses[i]));
+      setup_full_capture_of_logs(LOG_WARN);
+      connection_dir_reached_eof(dir_test_consensus_conn);
+      teardown_capture_of_logs();
+    }
+    if (!dir_test_consensus_conn->base_.marked_for_close)
+      connection_mark_for_close(TO_CONN(dir_test_consensus_conn));
+    close_closeable_connections();
+    dir_test_consensus_conn = NULL;
+    options->DisableNetwork = 0;
+    entry_guards_update_all(gs);
+    tt_int_op(attempted[0]->is_reachable, OP_EQ, GUARD_REACHABLE_YES);
+    tt_assert(attempted[0]->is_primary);
+    tt_int_op(smartlist_len(gs->sampled_entry_guards), OP_EQ, n_sampled);
+    tt_int_op(smartlist_len(gs->confirmed_entry_guards), OP_EQ, 1);
+    tt_int_op(gs->next_confirmed_idx, OP_EQ, 1);
+    if (i == 2) {
+      tt_assert(!attempted[i]->is_primary);
+      tt_int_op(attempted[i]->confirmed_idx, OP_EQ, -1);
+    }
+  }
+  /* Even a fallback aliasing a cooled guard cannot bypass deferral. */
+  networkstatus_reset_download_failures();
+  update_networkstatus_downloads(start + 599);
+  tt_ptr_op(dir_test_consensus_conn, OP_EQ, NULL);
+  tt_int_op(dir_test_consensus_launches, OP_EQ, 3);
+  tt_assert(gs->consensus_retry_in_progress);
+  dir_server_add(trusted_dir_server_new("retryauth", "192.0.2.4",
+      80, 9001, NULL, "other authority id!!", NULL, V3_DIRINFO, 1));
+  directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+      ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+      DL_WANT_AUTHORITY);
+  tt_ptr_op(dir_test_consensus_conn, OP_EQ, NULL);
+  clear_dir_servers();
+  /* Document backoff still wins when the monotonic cooldown has expired. */
+  monotime_coarse_set_mock_time_nsec(UINT64_C(602000000000));
+  dl->next_attempt_at = start + 700;
+  update_networkstatus_downloads(start + 601);
+  tt_ptr_op(dir_test_consensus_conn, OP_EQ, NULL);
+  if (spare_response) {
+    /* Model primaries still cooling while the spare is eligible again. */
+    attempted[0]->next_consensus_attempt_msec = 1202000;
+    attempted[1]->next_consensus_attempt_msec = 1202000;
+    attempted[2]->next_consensus_attempt_msec = 0;
+  }
+  update_networkstatus_downloads(start + 700);
+  tt_assert(dir_test_consensus_conn && dir_test_consensus_conn->guard_state);
+  tt_ptr_op(entry_guard_handle_get(
+                            dir_test_consensus_conn->guard_state->guard),
+            OP_EQ, attempted[spare_response ? 2 : 0]);
+  tt_int_op(traffic->state, OP_EQ, GUARD_CIRC_STATE_COMPLETE);
+
+  /* Trust the fixture's signer, retaining real signature verification. The
+   * historical certificate's expiry is advanced for this test's clock. */
+  dir_server_t *authority = trusted_dir_server_new("test", "192.0.2.3",
+      80, 9001, NULL, "test authority id!!!",
+      consensus_retry_cert->cache_info.identity_digest, V3_DIRINFO, 1);
+  tt_assert(authority);
+  dir_server_add(authority);
+  tt_int_op(trusted_dirs_load_certs_from_string(AUTHORITY_CERT_1,
+                 TRUSTED_DIRS_CERTS_SRC_FROM_STORE, 0, NULL), OP_EQ, 0);
+  authority_cert_t *cert = authority_cert_get_newest_by_id(
+                          consensus_retry_cert->cache_info.identity_digest);
+  tt_assert(cert);
+  cert->expires = start + 86400;
+  UNMOCK(networkstatus_get_latest_consensus_by_flavor);
+  UNMOCK(networkstatus_get_reasonably_live_consensus);
+  UNMOCK(nodelist_get_list);
+  UNMOCK(node_get_by_id);
+  UNMOCK(node_get_mutable_by_id);
+  update_approx_time(start + 700);
+  char headers[128];
+  tor_snprintf(headers, sizeof(headers),
+               "HTTP/1.0 200 OK\r\nContent-Length: %lu\r\n\r\n",
+               (unsigned long)strlen(consensus));
+  buf_add(dir_test_consensus_conn->base_.inbuf, headers, strlen(headers));
+  buf_add(dir_test_consensus_conn->base_.inbuf, consensus, strlen(consensus));
+  tt_int_op(connection_dir_reached_eof(dir_test_consensus_conn), OP_EQ, 0);
+  networkstatus_t *installed = networkstatus_get_latest_consensus_by_flavor(
+                                                        FLAV_MICRODESC);
+  tt_assert(installed);
+  tt_i64_op(installed->valid_after, OP_EQ, start - 100);
+  tt_int_op(consensus_is_waiting_for_certs(), OP_EQ, 0);
+  tt_assert(!gs->consensus_retry_in_progress);
+  /* Even a verified, usable consensus must not confirm its supplier. */
+  tt_int_op(attempted[2]->confirmed_idx, OP_EQ, -1);
+  tt_int_op(gs->next_confirmed_idx, OP_EQ, 1);
+  close_closeable_connections();
+  dir_test_consensus_conn = NULL;
+  const int finished_launches = dir_test_consensus_launches;
+  update_networkstatus_downloads(start + 701);
+  tt_int_op(dir_test_consensus_launches, OP_EQ, finished_launches);
+
+ done:
+  teardown_capture_of_logs();
+  options->DisableNetwork = 1;
+  if (dir_test_consensus_conn) {
+    if (!dir_test_consensus_conn->base_.marked_for_close)
+      connection_mark_for_close(TO_CONN(dir_test_consensus_conn));
+    close_closeable_connections();
+    dir_test_consensus_conn = NULL;
+  }
+  if (traffic)
+    entry_guard_cancel(&traffic);
+  clear_dir_servers();
+  UNMOCK(directory_initiate_request_impl);
+  UNMOCK(node_get_mutable_by_id);
+  UNMOCK(networkstatus_get_latest_consensus_by_flavor);
+  UNMOCK(router_have_minimum_dir_info);
+  entry_guards_free_all();
+  tor_free(consensus);
+  smartlist_free(guard_test_consensus->routerstatus_list);
+  authority_cert_free(consensus_retry_cert);
+  sr_state_free_all();
+  monotime_disable_test_mocking();
+  dir_test_cleanup_connections(dispatcher);
+}
+
 struct testcase_t dir_tests[] = {
+  { "consensus_retry_scheduler", test_dir_consensus_retry_scheduler,
+    TT_FORK, &guard_test_network, NULL },
+  { "consensus_retry_scheduler_spare", test_dir_consensus_retry_scheduler,
+    TT_FORK, &guard_test_network, (void *)"spare" },
+
   DIR_LEGACY(nicknames),
   /* extrainfo without any stats */
   DIR_ARG(formats_rsa_ed25519, TT_FORK, ""),

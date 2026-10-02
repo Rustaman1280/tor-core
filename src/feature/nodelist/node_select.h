@@ -73,6 +73,8 @@ typedef enum bandwidth_weight_rule_t {
  * Passed to router_pick_directory_server (et al)
  */
 #define PDS_NO_EXISTING_MICRODESC_FETCH (1<<4)
+/** Do not bypass sampled guards' consensus deadlines via bootstrap lists. */
+#define PDS_EXCLUDE_CONSENSUS_COOLDOWN (1<<5)
 
 const routerstatus_t *router_pick_directory_server(dirinfo_type_t type,
                                                    int flags);

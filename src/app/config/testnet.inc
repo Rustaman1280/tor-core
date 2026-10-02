@@ -27,6 +27,7 @@
 { "TestingBridgeDownloadInitialDelay", "10" },
 { "TestingBridgeBootstrapDownloadInitialDelay", "0" },
 { "TestingClientMaxIntervalWithoutRequest", "5 seconds" },
+{ "TestingConsensusGuardAttemptInterval", "1 second" },
 { "TestingDirConnectionMaxStall", "30 seconds" },
 { "TestingEnableConnBwEvent", "1" },
 { "TestingEnableCellStatsEvent", "1" },

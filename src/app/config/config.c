@@ -772,6 +772,7 @@ static const config_var_t option_vars_[] = {
    * configured bridge with this schedule. */
   V(TestingBridgeBootstrapDownloadInitialDelay, CSV_INTERVAL, "0"),
   V(TestingClientMaxIntervalWithoutRequest, INTERVAL, "10 minutes"),
+  V(TestingConsensusGuardAttemptInterval, INTERVAL, "10 minutes"),
   V(TestingDirConnectionMaxStall, INTERVAL, "5 minutes"),
   OBSOLETE("TestingConsensusMaxDownloadTries"),
   OBSOLETE("ClientBootstrapConsensusMaxDownloadTries"),
@@ -4018,6 +4019,7 @@ options_validate_cb(const void *old_options_, void *options_, char **msg)
     CHECK_DEFAULT(TestingBridgeDownloadInitialDelay);
     CHECK_DEFAULT(TestingBridgeBootstrapDownloadInitialDelay);
     CHECK_DEFAULT(TestingClientMaxIntervalWithoutRequest);
+    CHECK_DEFAULT(TestingConsensusGuardAttemptInterval);
     CHECK_DEFAULT(TestingDirConnectionMaxStall);
     CHECK_DEFAULT(TestingAuthKeyLifetime);
     CHECK_DEFAULT(TestingLinkCertLifetime);
@@ -4043,6 +4045,10 @@ options_validate_cb(const void *old_options_, void *options_, char **msg)
     REJECT("TestingClientMaxIntervalWithoutRequest is way too low.");
   } else if (options->TestingClientMaxIntervalWithoutRequest > 3600) {
     COMPLAIN("TestingClientMaxIntervalWithoutRequest is insanely high.");
+  }
+
+  if (options->TestingConsensusGuardAttemptInterval < 1) {
+    REJECT("TestingConsensusGuardAttemptInterval must be positive.");
   }
 
   if (options->TestingDirConnectionMaxStall < 5) {

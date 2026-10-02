@@ -343,9 +343,13 @@ directory_pick_generic_dirserver(dirinfo_type_t type, int pds_flags,
     log_warn(LD_BUG, "Called when we have UseBridges set.");
 
   if (should_use_directory_guards(options)) {
-    const node_t *node = guards_choose_dirguard(dir_purpose, guard_state_out);
-    if (node)
-      rs = node->rs;
+    /* Consensus guards were already tried before the authority selection. */
+    if (dir_purpose != DIR_PURPOSE_FETCH_CONSENSUS) {
+      const node_t *node = guards_choose_dirguard(dir_purpose,
+                                                  guard_state_out);
+      if (node)
+        rs = node->rs;
+    }
   } else {
     /* anybody with a non-zero dirport will do */
     rs = router_pick_directory_server(type, pds_flags);
@@ -357,6 +361,15 @@ directory_pick_generic_dirserver(dirinfo_type_t type, int pds_flags,
   }
 
   return rs;
+}
+
+/** Whether local guard eligibility requires deferring the request. */
+static bool
+directory_consensus_guard_deferred(
+                              const consensus_guard_selection_t *selection)
+{
+  return selection->status == CONSENSUS_GUARD_COOLDOWN ||
+         selection->status == CONSENSUS_GUARD_PENDING;
 }
 
 /**
@@ -442,9 +455,10 @@ dir_consensus_request_set_additional_headers(directory_request_t *req,
  * connection purpose <b>dir_purpose</b>, intending to fetch descriptors
  * of purpose <b>router_purpose</b>, and requesting <b>resource</b>.
  * Use <b>pds_flags</b> as arguments to router_pick_directory_server()
- * or router_pick_trusteddirserver().
+ * or router_pick_trusteddirserver(). Distinguish local deferrals from
+ * committed attempts and failure to find any directory route.
  */
-MOCK_IMPL(void,
+MOCK_IMPL(dir_request_launch_status_t,
 directory_get_from_dirserver,(
                             uint8_t dir_purpose,
                             uint8_t router_purpose,
@@ -462,13 +476,32 @@ directory_get_from_dirserver,(
   dirinfo_type_t type = dir_fetch_type(dir_purpose, router_purpose, resource);
 
   if (type == NO_DIRINFO)
-    return;
+    return DIR_REQUEST_DEFERRED;
 
   if (!options->FetchServerDescriptors)
-    return;
+    return DIR_REQUEST_DEFERRED;
+
+  if (!get_via_tor && dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS)
+    pds_flags |= PDS_EXCLUDE_CONSENSUS_COOLDOWN;
 
   circuit_guard_state_t *guard_state = NULL;
-  if (!get_via_tor) {
+  /* Select ordinary consensus guards once, before bootstrap's authority
+   * schedule. Only exhaustion permits fallbacks: cooldowns and pending
+   * attempts must not cause extra directory exposure. In particular, stale
+   * routerstatus entries for unreachable guards do not prevent recovery. */
+  if (!get_via_tor && !options->UseBridges &&
+      dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS &&
+      should_use_directory_guards(options) &&
+      !dirclient_fetches_from_authorities(options)) {
+    consensus_guard_selection_t selection;
+    const node_t *node = guards_choose_consensus_guard(&guard_state,
+                                                      &selection);
+    if (directory_consensus_guard_deferred(&selection))
+      return DIR_REQUEST_DEFERRED;
+    if (node)
+      rs = node->rs;
+  }
+  if (!get_via_tor && !rs) {
     if (options->UseBridges && !(type & BRIDGE_DIRINFO)) {
       /* We want to ask a running bridge for which we have a descriptor.
        *
@@ -476,7 +509,12 @@ directory_get_from_dirserver,(
        * sort of dir fetch we'll be doing, so it won't return a bridge
        * that can't answer our question.
        */
-      const node_t *node = guards_choose_dirguard(dir_purpose, &guard_state);
+      consensus_guard_selection_t selection = {
+        .status = CONSENSUS_GUARD_UNAVAILABLE
+      };
+      const node_t *node = dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS ?
+        guards_choose_consensus_guard(&guard_state, &selection) :
+        guards_choose_dirguard(dir_purpose, &guard_state);
       if (node && node->ri) {
         /* every bridge has a routerinfo. */
         routerinfo_t *ri = node->ri;
@@ -496,6 +534,7 @@ directory_get_from_dirserver,(
         directory_request_set_guard_state(req, guard_state);
         directory_initiate_request(req);
         directory_request_free(req);
+        return DIR_REQUEST_ATTEMPTED;
       } else {
         if (guard_state) {
           entry_guard_cancel(&guard_state);
@@ -504,7 +543,7 @@ directory_get_from_dirserver,(
                            "nodes are available yet.");
       }
 
-      return;
+      return DIR_REQUEST_DEFERRED;
     } else {
       if (prefer_authority || (type & BRIDGE_DIRINFO)) {
         /* only ask authdirservers, and don't ask myself */
@@ -524,19 +563,18 @@ directory_get_from_dirserver,(
           if (rs) {
             log_debug(LD_DIR, "Deferring serverdesc fetch: all authorities "
                       "are in use.");
-            return;
+            return DIR_REQUEST_DEFERRED;
           }
         }
         if (rs == NULL && require_authority) {
           log_info(LD_DIR, "No authorities were available for %s: will try "
                    "later.", dir_conn_purpose_to_string(dir_purpose));
-          return;
+          return DIR_REQUEST_DEFERRED;
         }
       }
       if (!rs && !(type & BRIDGE_DIRINFO)) {
         rs = directory_pick_generic_dirserver(type, pds_flags,
-                                              dir_purpose,
-                                              &guard_state);
+                                              dir_purpose, &guard_state);
         if (!rs)
           get_via_tor = 1; /* last resort: try routing it via Tor */
       }
@@ -566,6 +604,7 @@ directory_get_from_dirserver,(
       directory_request_set_guard_state(req, guard_state);
     directory_initiate_request(req);
     directory_request_free(req);
+    return DIR_REQUEST_ATTEMPTED;
   } else {
     log_notice(LD_DIR,
                "While fetching directory info, "
@@ -576,6 +615,7 @@ directory_get_from_dirserver,(
       directory_all_unreachable(time(NULL));
     }
   }
+  return DIR_REQUEST_UNAVAILABLE;
 }
 
 /** As directory_get_from_dirserver, but initiates a request to <i>every</i>
@@ -1242,10 +1282,22 @@ directory_request_set_dir_from_routerstatus(directory_request_t *req)
  * Launch the provided directory request, configured in <b>request</b>.
  * After this function is called, you can free <b>request</b>.
  */
-MOCK_IMPL(void,
-directory_initiate_request,(directory_request_t *request))
+void
+directory_initiate_request(directory_request_t *request)
 {
   tor_assert(request);
+  if (request->indirection == DIRIND_ONEHOP &&
+      request->router_purpose != ROUTER_PURPOSE_BRIDGE) {
+    entry_guard_note_directory_attempt(request->guard_state, NULL,
+                                       request->dir_purpose);
+  }
+  directory_initiate_request_impl(request);
+}
+
+/** Transport boundary, after launch accounting has been committed. */
+MOCK_IMPL(STATIC void,
+directory_initiate_request_impl,(directory_request_t *request))
+{
   if (request->routerstatus) {
     tor_assert_nonfatal(
                ! directory_request_dir_contact_info_specified(request));

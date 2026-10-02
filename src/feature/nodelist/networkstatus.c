@@ -1063,10 +1063,15 @@ update_consensus_bootstrap_attempt_downloads(
                                      ? "authority"
                                      : "mirror"));
 
-    directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
-                                 ROUTER_PURPOSE_GENERAL, resource,
-                                 PDS_RETRY_IF_NO_SERVERS, want_authority);
-    /* schedule the next attempt */
+    dir_request_launch_status_t status = directory_get_from_dirserver(
+        DIR_PURPOSE_FETCH_CONSENSUS, ROUTER_PURPOSE_GENERAL, resource,
+        PDS_RETRY_IF_NO_SERVERS, want_authority);
+    if (status == DIR_REQUEST_DEFERRED) {
+      /* The periodic callback will recheck eligibility. A local deferral
+       * must not consume an attempt or increase network failure backoff. */
+      break;
+    }
+    /* Back off attempts and unavailable routes, as before. */
     download_status_increment_attempt(dls, resource, now);
   }
 }
@@ -2170,6 +2175,8 @@ networkstatus_set_current_consensus(const char *consensus,
   /* Reset the failure count only if this consensus is actually valid. */
   if (c->valid_after <= now && now <= c->valid_until) {
     download_status_reset(&consensus_dl_status[flav]);
+    if (is_usable_flavor)
+      entry_guards_note_consensus_success();
   } else {
     if (!from_cache)
       download_status_failed(&consensus_dl_status[flav], 0);

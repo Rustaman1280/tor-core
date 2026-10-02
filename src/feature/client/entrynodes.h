@@ -150,6 +150,9 @@ struct entry_guard_t {
   /** When did we last decide to try using this guard for a circuit? 0 for
    * "not since we started up." */
   time_t last_tried_to_connect;
+  /** Earliest next consensus attempt, in coarse monotonic milliseconds.
+   * Zero means never attempted. Shared by consensus flavors, not persisted. */
+  uint64_t next_consensus_attempt_msec;
   /** How reachable do we consider this guard to be? One of
    * GUARD_REACHABLE_NO, GUARD_REACHABLE_YES, or GUARD_REACHABLE_MAYBE. */
   unsigned is_reachable : 2;
@@ -238,6 +241,14 @@ struct guard_selection_t {
    * any guard.
    */
   int primary_guards_up_to_date;
+
+  /** Transient: a consensus attempt has not yet produced an accepted usable
+   * consensus. Does not affect traffic guard reachability or persistence. */
+  bool consensus_retry_in_progress;
+
+  /** Weak handle pinning the single ordinary-client directory alternative.
+   * Confirmation/promotion and cooldown must not open another spare slot. */
+  struct entry_guard_handle_t *consensus_spare;
 
   /**
    * A list of the sampled entry guards, as entry_guard_t structures.
@@ -348,6 +359,28 @@ const node_t *guards_choose_guard(const origin_circuit_t *circ,
                                   cpath_build_state_t *state,
                                   uint8_t purpose,
                                   circuit_guard_state_t **guard_state_out);
+void entry_guards_note_consensus_success(void);
+bool entry_guard_consensus_is_in_cooldown(const char *identity);
+void entry_guard_note_directory_attempt(circuit_guard_state_t *state,
+                                        const char *bridge_identity,
+                                        uint8_t dir_purpose);
+/** Why consensus guard selection succeeded or must wait/fall back. */
+typedef enum {
+  CONSENSUS_GUARD_USABLE,
+  CONSENSUS_GUARD_COOLDOWN,
+  CONSENSUS_GUARD_PENDING,
+  CONSENSUS_GUARD_UNAVAILABLE,
+} consensus_guard_status_t;
+
+typedef struct {
+  consensus_guard_status_t status;
+  /** Earliest cooldown expiry relative to selection time; zero otherwise. */
+  uint64_t retry_after_msec;
+} consensus_guard_selection_t;
+
+const node_t *guards_choose_consensus_guard(
+                              circuit_guard_state_t **guard_state_out,
+                              consensus_guard_selection_t *selection_out);
 const node_t *guards_choose_dirguard(uint8_t dir_purpose,
                                      circuit_guard_state_t **guard_state_out);
 

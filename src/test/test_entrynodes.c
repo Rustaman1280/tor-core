@@ -17,6 +17,7 @@
 #define ENTRYNODES_PRIVATE
 #define ROUTERLIST_PRIVATE
 #define DIRCLIENT_PRIVATE
+#define NETWORKSTATUS_PRIVATE
 #define PT_PRIVATE
 
 #include "core/or/or.h"
@@ -26,6 +27,7 @@
 #include "core/or/connection_edge.h"
 #include "core/or/socks_request_st.h"
 #include "lib/net/socket.h"
+#include "lib/time/compat_time.h"
 #include "lib/evloop/compat_libevent.h"
 #include <event2/event.h>
 #include "lib/tls/tortls.h"
@@ -56,8 +58,16 @@
 #include "feature/dircommon/directory.h"
 #include "feature/dirclient/dirclient.h"
 #include "feature/dirclient/dlstatus.h"
+#include "feature/dirclient/download_status_st.h"
 #include "feature/client/entrynodes.h"
 #include "feature/nodelist/nodelist.h"
+#include "feature/nodelist/microdesc.h"
+#include "feature/nodelist/authcert.h"
+#include "feature/nodelist/authority_cert_st.h"
+#include "feature/dirparse/authcert_parse.h"
+#include "feature/dirauth/shared_random.h"
+#include "feature/dirauth/shared_random_state.h"
+#include "feature/relay/router.h"
 #include "feature/nodelist/dirlist.h"
 #include "feature/nodelist/node_select.h"
 #include "feature/dirclient/dir_server_st.h"
@@ -289,6 +299,7 @@ test_entry_guard_encode_for_state_maximal(void *arg)
   eg->confirmed_on_date = 1479081690;
   eg->confirmed_idx = 333;
   eg->sampled_idx = 42;
+  eg->next_consensus_attempt_msec = 1234567;
   eg->extra_state_fields = tor_strdup("and the green grass grew all around");
 
   char *s = NULL;
@@ -327,6 +338,7 @@ test_entry_guard_parse_from_state_minimal(void *arg)
   tt_assert(eg);
 
   tt_str_op(eg->selection_name, OP_EQ, "default_plus");
+  tt_u64_op(eg->next_consensus_attempt_msec, OP_EQ, 0);
   test_mem_op_hex(eg->identity, OP_EQ,
                   "596f75206d6179206e656564206120686f626279");
   tt_str_op(eg->nickname, OP_EQ, "$596F75206D6179206E656564206120686F626279");
@@ -2806,7 +2818,7 @@ test_entry_guard_outdated_dirserver_exclusion(void *arg)
   /* ... now mock some functions */
   mock_ns_val = tor_malloc_zero(sizeof(networkstatus_t));
   MOCK(networkstatus_get_latest_consensus_by_flavor, mock_ns_get_by_flavor);
-  MOCK(directory_initiate_request, mock_directory_initiate_request);
+  MOCK(directory_initiate_request_impl, mock_directory_initiate_request);
 
   /* Test logic:
    *  0. Create a proper guard set and primary guard list.
@@ -2864,7 +2876,7 @@ test_entry_guard_outdated_dirserver_exclusion(void *arg)
 
  done:
   UNMOCK(networkstatus_get_latest_consensus_by_flavor);
-  UNMOCK(directory_initiate_request);
+  UNMOCK(directory_initiate_request_impl);
   smartlist_free(digests);
   tor_free(mock_ns_val);
   tor_free(args);
@@ -3250,16 +3262,13 @@ test_entry_guard_establishment_bridges(void *arg)
   tt_int_op(gs->type, OP_EQ, GS_TYPE_BRIDGE);
   entry_guards_expand_sample(gs);
   int n_sampled = smartlist_len(gs->sampled_entry_guards);
-  tt_int_op(n_sampled, OP_EQ, 20);
-  int sampled_fetches = 0, unsampled_fetches = 0;
+  tt_int_op(n_sampled, OP_EQ, 30);
+  int sampled_fetches = 0;
   const smartlist_t *bridges = bridge_list_get();
   for (int i = 0; i < smartlist_len(bridges); ++i) {
     const bridge_info_t *bridge = smartlist_get(bridges, i);
     state = get_guard_state_for_bridge_desc_fetch(bridge);
-    if (!state) {
-      ++unsampled_fetches;
-      continue;
-    }
+    tt_assert(state);
     ++sampled_fetches;
     entry_guard_t *g = entry_guard_handle_get(state->guard);
     tt_assert(g);
@@ -3271,8 +3280,7 @@ test_entry_guard_establishment_bridges(void *arg)
     tt_int_op(g->is_pending, OP_EQ, 0);
     tt_int_op(smartlist_len(gs->sampled_entry_guards), OP_EQ, n_sampled);
   }
-  tt_int_op(sampled_fetches, OP_EQ, 20);
-  tt_int_op(unsampled_fetches, OP_EQ, 10);
+  tt_int_op(sampled_fetches, OP_EQ, 30);
   /* A configured bridge removed during an attempt is not resurrected. */
   for (int i = 0; i < smartlist_len(bridges); ++i) {
     state = get_guard_state_for_bridge_desc_fetch(smartlist_get(bridges, i));
@@ -3652,7 +3660,7 @@ test_entry_guard_establishment_bridge_retry(void *arg)
   entry_guard_t *g = smartlist_get(gs->sampled_entry_guards, 0);
   tt_assert(g->is_primary);
   MOCK(tor_connect_socket, establishment_socket_failure);
-  MOCK(directory_initiate_request, bridge_retry_directory_request);
+  MOCK(directory_initiate_request_impl, bridge_retry_directory_request);
   bridge_retry_chan = NULL;
   bridge_retry_state = NULL;
   bridge_retry_requests = connect_attempts = 0;
@@ -3719,7 +3727,7 @@ test_entry_guard_establishment_bridge_retry(void *arg)
   close_closeable_connections();
   channel_free_all();
   bridge_retry_chan = NULL;
-  UNMOCK(directory_initiate_request);
+  UNMOCK(directory_initiate_request_impl);
   UNMOCK(tor_connect_socket);
   entry_guards_free_all();
   bridges_free_all();
@@ -3910,6 +3918,799 @@ test_entry_guard_establishment_postopen_circuit(void *arg)
   extend_info_free(ei);
   UNMOCK(connection_or_connect);
   guard_selection_free(gs);
+  dir_test_cleanup_connections(dispatcher);
+}
+
+static networkstatus_t *
+consensus_retry_current(void)
+{
+  return guard_test_consensus;
+}
+
+/* Ordinary clients may use a nonprimary after real OR failures, but must
+ * not walk the sample just because that guard's directory cooldown is set. */
+static void
+test_entry_guard_consensus_primary_failure(void *arg)
+{
+  (void)arg;
+  guard_selection_t *gs = get_guard_selection_info();
+  circuit_guard_state_t *state = NULL;
+  const node_t *node = NULL;
+  or_options_t *options = get_options_mutable();
+  options->NumPrimaryGuards = 2;
+  options->NumDirectoryGuards = 1;
+  entry_guards_update_primary(gs);
+  SMARTLIST_FOREACH_BEGIN(gs->primary_entry_guards, entry_guard_t *, g) {
+    g->last_tried_to_connect = approx_time();
+    entry_guards_note_guard_failure(gs, g);
+  } SMARTLIST_FOREACH_END(g);
+  tt_int_op(entry_guard_pick_for_circuit(gs, GUARD_USAGE_DIRGUARD, NULL,
+                                        &node, &state), OP_EQ, 0);
+  tt_assert(node);
+  tt_assert(!entry_guard_handle_get(state->guard)->is_primary);
+  entry_guard_cancel(&state);
+  setup_full_capture_of_logs(LOG_NOTICE);
+  tt_ptr_op(guards_choose_consensus_guard(&state, NULL), OP_EQ, node);
+  teardown_capture_of_logs();
+  entry_guard_t *spare = entry_guard_handle_get(state->guard);
+  entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+  entry_guard_cancel(&state);
+  consensus_guard_selection_t cooldown;
+  tt_ptr_op(guards_choose_consensus_guard(&state, &cooldown), OP_EQ, NULL);
+  tt_int_op(cooldown.status, OP_EQ, CONSENSUS_GUARD_COOLDOWN);
+  /* Failure of this spare's OR connection, unlike a directory failure,
+   * authorizes trying the next sampled guard. */
+  entry_guards_note_guard_failure(gs, spare);
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  tt_ptr_op(entry_guard_handle_get(state->guard), OP_NE, spare);
+  entry_guard_cancel(&state);
+  /* Recovering a primary restores preference without waiting for the spare. */
+  entry_guard_t *primary = smartlist_get(gs->primary_entry_guards, 0);
+  primary->last_tried_to_connect = approx_time() - 601;
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  tt_ptr_op(entry_guard_handle_get(state->guard), OP_EQ, primary);
+ done:
+  teardown_capture_of_logs();
+  if (state)
+    entry_guard_cancel(&state);
+}
+
+/* Candidate inspection, cooldown, and traffic selection have independent
+ * lifetimes. Keep more stored primaries than the directory-use cap. */
+static void
+test_entry_guard_consensus_cooldown(void *arg)
+{
+  (void)arg;
+  guard_selection_t *gs = get_guard_selection_info();
+  circuit_guard_state_t *state = NULL;
+  const node_t *node = NULL;
+  or_options_t *options = get_options_mutable();
+  options->NumPrimaryGuards = 2;
+  options->NumDirectoryGuards = 0;
+  options->NumEntryGuards = 0;
+  options->PathBiasDropGuards = 0;
+  guard_test_consensus->net_params = smartlist_new();
+  smartlist_add_strdup(guard_test_consensus->net_params,
+                      "guard-n-primary-dir-guards-to-use=2");
+  smartlist_add_strdup(guard_test_consensus->net_params,
+                      "guard-n-primary-guards-to-use=2");
+  MOCK(networkstatus_get_latest_consensus, consensus_retry_current);
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  tt_int_op(get_n_primary_guards_to_use(GUARD_USAGE_DIRGUARD), OP_EQ, 2);
+  tt_int_op(get_n_primary_guards_to_use(GUARD_USAGE_TRAFFIC), OP_EQ, 2);
+  entry_guards_update_primary(gs);
+  tt_int_op(smartlist_len(gs->primary_entry_guards), OP_EQ, 2);
+  entry_guard_t *g[2];
+  for (int i = 0; i < 2; ++i) {
+    node = guards_choose_dirguard(DIR_PURPOSE_FETCH_CONSENSUS, &state);
+    tt_assert(node);
+    g[i] = entry_guard_handle_get(state->guard);
+    tt_u64_op(g[i]->next_consensus_attempt_msec, OP_EQ, 0);
+    /* Selection alone does not consume a slot. */
+    entry_guard_cancel(&state);
+    node = guards_choose_dirguard(DIR_PURPOSE_FETCH_CONSENSUS, &state);
+    tt_assert(node);
+    g[i] = entry_guard_handle_get(state->guard);
+    entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+    tt_u64_op(g[i]->next_consensus_attempt_msec, OP_EQ, 601000);
+    entry_guard_dir_succeeded(state);
+    entry_guard_cancel(&state);
+  }
+  tt_ptr_op(g[0], OP_NE, g[1]);
+  /* One sampled alternative is allowed. Pending and cooldown must not
+   * expose more sampled guards or primaries beyond the configured cap. */
+  tt_assert(guards_choose_dirguard(DIR_PURPOSE_FETCH_CONSENSUS, &state));
+  entry_guard_t *spare = entry_guard_handle_get(state->guard);
+  tt_assert(!spare->is_primary);
+  circuit_guard_state_t *pending = NULL;
+  tt_ptr_op(guards_choose_consensus_guard(&pending, NULL), OP_EQ, NULL);
+  entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+  entry_guard_cancel(&state);
+  for (int second = 599; second <= 601; ++second) {
+    monotime_coarse_set_mock_time_nsec((second + UINT64_C(1)) * 1000000000);
+    node = guards_choose_dirguard(DIR_PURPOSE_FETCH_CONSENSUS, &state);
+    if (second == 599) {
+      tt_ptr_op(node, OP_EQ, NULL);
+    } else {
+      tt_assert(node);
+      entry_guard_cancel(&state);
+    }
+  }
+  /* Least-recent preference after a long request, independent of wall time. */
+  g[0]->next_consensus_attempt_msec = 600000;
+  g[1]->next_consensus_attempt_msec = 601000;
+  node = guards_choose_dirguard(DIR_PURPOSE_FETCH_CONSENSUS, &state);
+  tt_ptr_op(entry_guard_handle_get(state->guard), OP_EQ, g[0]);
+  entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+  entry_guard_cancel(&state);
+  node = guards_choose_dirguard(DIR_PURPOSE_FETCH_CONSENSUS, &state);
+  tt_ptr_op(entry_guard_handle_get(state->guard), OP_EQ, g[1]);
+  entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+  entry_guard_cancel(&state);
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  tt_ptr_op(entry_guard_handle_get(state->guard), OP_EQ, spare);
+  entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+  entry_guard_cancel(&state);
+  networkstatus_reset_download_failures();
+  tt_ptr_op(guards_choose_dirguard(DIR_PURPOSE_FETCH_CONSENSUS, &state),
+            OP_EQ, NULL);
+  tt_assert(guards_choose_dirguard(DIR_PURPOSE_FETCH_MICRODESC, &state));
+  entry_guard_cancel(&state);
+  tt_int_op(entry_guard_pick_for_circuit(gs, GUARD_USAGE_TRAFFIC, NULL,
+                                       &node, &state), OP_EQ, 0);
+  entry_guard_succeeded(&state);
+  tt_int_op(g[0]->is_reachable, OP_EQ, GUARD_REACHABLE_YES);
+  tt_u64_op(g[0]->next_consensus_attempt_msec, OP_EQ, 1202000);
+  /* A removed guard leaves only an invalid weak handle. */
+  entry_guards_free_all();
+  entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+
+ done:
+  if (state)
+    entry_guard_cancel(&state);
+  entry_guards_free_all();
+  monotime_disable_test_mocking();
+  UNMOCK(networkstatus_get_latest_consensus);
+  SMARTLIST_FOREACH(guard_test_consensus->net_params, char *, p, tor_free(p));
+  smartlist_free(guard_test_consensus->net_params);
+  guard_test_consensus->net_params = NULL;
+}
+
+/* Bootstrap list aliases share guard cooldowns, even when all fallback
+ * running flags are reset. Promotion must not add spare slots. */
+static void
+test_entry_guard_consensus_fallback_identity(void *arg)
+{
+  (void)arg;
+  guard_selection_t *gs = get_guard_selection_info();
+  or_options_t *options = get_options_mutable();
+  options->UseEntryGuards = 1;
+  options->NumPrimaryGuards = 1;
+  options->NumDirectoryGuards = 1;
+  options->PathBiasDropGuards = 0;
+  circuit_guard_state_t *state = NULL;
+  const node_t *node = NULL;
+  tor_addr_t addr;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  clear_dir_servers();
+  node = guards_choose_consensus_guard(&state, NULL);
+  tt_assert(node);
+  entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+  entry_guard_cancel(&state);
+  tor_addr_parse(&addr, "192.0.2.1");
+  dir_server_add(fallback_dir_server_new(&addr, 80, 9001, NULL,
+                                        node->identity, 1));
+  const int flags = PDS_RETRY_IF_NO_SERVERS |
+                    PDS_EXCLUDE_CONSENSUS_COOLDOWN;
+  tt_ptr_op(router_pick_fallback_dirserver(V3_DIRINFO, flags), OP_EQ, NULL);
+  /* Filtering does not suppress a distinct bootstrap fallback. */
+  tor_addr_parse(&addr, "192.0.2.2");
+  dir_server_add(fallback_dir_server_new(&addr, 80, 9001, NULL,
+                                        "test fallback id!!!!", 1));
+  const routerstatus_t *rs = router_pick_fallback_dirserver(V3_DIRINFO, flags);
+  tt_assert(rs);
+  tt_mem_op(rs->identity_digest, OP_NE, node->identity, DIGEST_LEN);
+  clear_dir_servers();
+  dir_server_add(fallback_dir_server_new(&addr, 80, 9001, NULL,
+                                        node->identity, 1));
+  /* Directory success must not promote the spare. Traffic success still
+   * promotes it ahead of the unconfirmed primary. */
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  entry_guard_t *spare = entry_guard_handle_get(state->guard);
+  tt_assert(!spare->is_primary);
+  entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+  const unsigned old_state = state->state;
+  spare->is_reachable = GUARD_REACHABLE_NO;
+  spare->failing_since = approx_time() - 1;
+  spare->is_usable_filtered_guard = 0;
+  gs->last_time_on_internet = approx_time() - 1;
+  entry_guard_dir_succeeded(state);
+  tt_int_op(spare->is_reachable, OP_EQ, GUARD_REACHABLE_YES);
+  tt_int_op(spare->is_pending, OP_EQ, 0);
+  tt_i64_op(spare->failing_since, OP_EQ, 0);
+  tt_assert(spare->is_usable_filtered_guard);
+  tt_i64_op(gs->last_time_on_internet, OP_EQ, approx_time());
+  tt_int_op(spare->confirmed_idx, OP_EQ, -1);
+  tt_i64_op(spare->confirmed_on_date, OP_EQ, 0);
+  tt_int_op(smartlist_len(gs->confirmed_entry_guards), OP_EQ, 0);
+  tt_int_op(gs->next_confirmed_idx, OP_EQ, 0);
+  tt_assert(!spare->is_primary);
+  tt_int_op(state->state, OP_EQ, old_state);
+  tt_u64_op(spare->next_consensus_attempt_msec, OP_EQ, 601000);
+  entry_guard_cancel(&state);
+  state = circuit_guard_state_new(spare,
+                           GUARD_CIRC_STATE_USABLE_IF_NO_BETTER_GUARD, NULL);
+  tt_int_op(entry_guard_succeeded(&state), OP_EQ, GUARD_USABLE_NOW);
+  entry_guard_cancel(&state);
+  tt_assert(spare->is_primary);
+  tt_ptr_op(entry_guard_handle_get(gs->consensus_spare), OP_EQ, spare);
+  tt_ptr_op(guards_choose_consensus_guard(&state, NULL), OP_EQ, NULL);
+  monotime_coarse_set_mock_time_nsec(UINT64_C(601000000000));
+  rs = router_pick_fallback_dirserver(V3_DIRINFO, flags);
+  tt_assert(rs);
+  tt_mem_op(rs->identity_digest, OP_EQ, node->identity, DIGEST_LEN);
+  /* A late response cannot revive a removed guard or affect circuit state. */
+  state = circuit_guard_state_new(spare,
+                           GUARD_CIRC_STATE_WAITING_FOR_BETTER_GUARD, NULL);
+  entry_guard_dir_succeeded(state);
+  tt_int_op(state->state, OP_EQ, GUARD_CIRC_STATE_WAITING_FOR_BETTER_GUARD);
+  entry_guards_free_all();
+  tt_ptr_op(entry_guard_handle_get(state->guard), OP_EQ, NULL);
+  entry_guard_dir_succeeded(state);
+  entry_guard_dir_succeeded(NULL);
+ done:
+  if (state)
+    entry_guard_cancel(&state);
+  clear_dir_servers();
+  monotime_disable_test_mocking();
+}
+
+/* Local request rejection must release the pinned alternative, without
+ * undoing its cooldown or falsely declaring an OR failure. */
+static void
+test_entry_guard_consensus_prelaunch_failure(void *arg)
+{
+  (void)arg;
+  get_options_mutable()->NumPrimaryGuards = 1;
+  get_options_mutable()->NumDirectoryGuards = 1;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  circuit_guard_state_t *state = NULL;
+  directory_request_t *req = NULL;
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  entry_guard_note_directory_attempt(state, NULL, DIR_PURPOSE_FETCH_CONSENSUS);
+  entry_guard_cancel(&state);
+  const node_t *node = guards_choose_consensus_guard(&state, NULL);
+  tt_assert(node);
+  entry_guard_t *spare = entry_guard_handle_get(state->guard);
+  tt_assert(!spare->is_primary);
+  const unsigned reachable = spare->is_reachable;
+  /* Selection flags can outlive the address information they describe. */
+  tor_addr_make_null(&node->rs->ipv4_addr, AF_INET);
+  tor_addr_make_null(&node->rs->ipv6_addr, AF_INET6);
+  node->rs->ipv4_orport = node->rs->ipv6_orport = 0;
+  node->rs->ipv4_dirport = 0;
+  req = directory_request_new(DIR_PURPOSE_FETCH_CONSENSUS);
+  directory_request_set_routerstatus(req, node->rs); /* No usable address. */
+  directory_request_set_guard_state(req, state);
+  state = NULL;
+  directory_request_set_resource(req, "microdesc");
+  setup_full_capture_of_logs(LOG_WARN);
+  directory_initiate_request(req);
+  teardown_capture_of_logs();
+  directory_request_free(req);
+  tt_assert(!spare->is_pending);
+  tt_int_op(spare->is_reachable, OP_EQ, reachable);
+  tt_u64_op(spare->next_consensus_attempt_msec, OP_EQ, 601000);
+  tt_ptr_op(guards_choose_consensus_guard(&state, NULL), OP_EQ, NULL);
+  monotime_coarse_set_mock_time_nsec(UINT64_C(601000000000));
+  /* Consume the primary's turn, then retry the same pinned alternative. */
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  tt_assert(entry_guard_handle_get(state->guard)->is_primary);
+  entry_guard_note_directory_attempt(state, NULL, DIR_PURPOSE_FETCH_CONSENSUS);
+  entry_guard_cancel(&state);
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  tt_ptr_op(entry_guard_handle_get(state->guard), OP_EQ, spare);
+
+ done:
+  teardown_capture_of_logs();
+  directory_request_free(req);
+  if (state)
+    entry_guard_cancel(&state);
+  monotime_disable_test_mocking();
+}
+
+/* No traffic, descriptor refresh, or failure callback is required to wake a
+ * bridge consensus retry. Cooldown must allow both additional primaries
+ * and configured nonprimaries without changing OR reachability. */
+static void
+test_entry_guard_consensus_bridge_retry(void *arg)
+{
+  const struct testcase_t *testcase = arg;
+  const bool snowflake = testcase->setup_data &&
+                         !strcmp(testcase->setup_data, "snowflake");
+  const int n_bridges = testcase->setup_data && !snowflake ? 3 : 1;
+  const bool slow = testcase->setup_data &&
+                    !strcmp(testcase->setup_data, "slow");
+  void *dispatcher = dir_test_setup_connections();
+  or_options_t *options = get_options_mutable();
+  options->UseBridges = 1;
+  options->NumPrimaryGuards = n_bridges == 1 ? 1 : 2;
+  options->NumDirectoryGuards = 1;
+  options->PathBiasDropGuards = 0;
+  routerinfo_t ri[3];
+  memset(ri, 0, sizeof(ri));
+  circuit_guard_state_t *state = NULL;
+  char *missing = NULL;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  const time_t start = time(NULL);
+  mark_bridge_list();
+  for (int i = 0; i < n_bridges; ++i) {
+    node_t *node = smartlist_get(guard_test_nodes, i);
+    tor_addr_from_ipv4h(&node->rs->ipv4_addr, 0x04020202 + i);
+    ri[i].purpose = ROUTER_PURPOSE_BRIDGE;
+    tor_addr_copy(&ri[i].ipv4_addr, &node->rs->ipv4_addr);
+    ri[i].ipv4_orport = node->rs->ipv4_orport;
+    memcpy(ri[i].cache_info.identity_digest, node->identity, DIGEST_LEN);
+    node->ri = &ri[i];
+    char line[128];
+    tor_snprintf(line, sizeof(line), "%s4.2.2.%d:1234 %s",
+                 snowflake ? "snowflake " : "", 2 + i,
+                 hex_str(node->identity, DIGEST_LEN));
+    bridge_add_from_config(parse_bridge_line(line));
+    download_status_t *dl = get_bridge_dl_status_by_id(node->identity);
+    tt_assert(dl);
+    dl->next_attempt_at = start + 10800;
+  }
+  guard_selection_t *gs = get_guard_selection_info();
+  entry_guards_update_primary(gs);
+  tt_int_op(smartlist_len(gs->sampled_entry_guards), OP_EQ, n_bridges);
+  tt_int_op(smartlist_len(gs->primary_entry_guards), OP_EQ,
+            options->NumPrimaryGuards);
+  if (slow) {
+    entry_guard_t *first = NULL;
+    for (int i = 0; i < n_bridges; ++i) {
+      tt_assert(guards_choose_consensus_guard(&state, NULL));
+      entry_guard_t *g = entry_guard_handle_get(state->guard);
+      if (!i) {
+        first = g;
+        tt_assert(g->is_primary);
+      } else {
+        tt_ptr_op(g, OP_NE, first);
+        tt_u64_op(g->next_consensus_attempt_msec, OP_EQ, 0);
+      }
+      entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+      entry_guard_cancel(&state);
+      monotime_coarse_set_mock_time_nsec(
+          (UINT64_C(1) + (i + 1) * 601) * 1000000000);
+    }
+    /* Accepted consensus restores preference, preserving cooldowns. */
+    entry_guards_note_consensus_success();
+    tt_assert(guards_choose_consensus_guard(&state, NULL));
+    tt_ptr_op(entry_guard_handle_get(state->guard), OP_EQ, first);
+    goto done;
+  }
+  MOCK(directory_initiate_request_impl, dir_test_consensus_request);
+  MOCK(networkstatus_get_latest_consensus_by_flavor,
+       guard_test_latest_consensus);
+  dir_test_consensus_launches = 0;
+  dir_test_consensus_conn = NULL;
+  networkstatus_reset_download_failures();
+  download_status_t *dl = networkstatus_get_dl_status_by_flavor_running(
+                                                   usable_consensus_flavor());
+  time_t now = MAX(start, dl->next_attempt_at);
+  for (int i = 0; i < n_bridges; ++i) {
+    update_approx_time(now);
+    update_networkstatus_downloads(now);
+    tt_assert(dir_test_consensus_conn && dir_test_consensus_conn->guard_state);
+    entry_guard_t *g =
+      entry_guard_handle_get(dir_test_consensus_conn->guard_state->guard);
+    tt_int_op(g->is_primary, OP_EQ, i < options->NumPrimaryGuards);
+    tt_u64_op(g->next_consensus_attempt_msec, OP_GT,
+              monotime_coarse_absolute_msec());
+    entry_guard_dir_succeeded(dir_test_consensus_conn->guard_state);
+    options->DisableNetwork = 1;
+    connection_mark_for_close(TO_CONN(dir_test_consensus_conn));
+    close_closeable_connections();
+    dir_test_consensus_conn = NULL;
+    options->DisableNetwork = 0;
+    tt_int_op(g->is_reachable, OP_EQ, GUARD_REACHABLE_YES);
+    now = MAX(now, dl->next_attempt_at);
+  }
+  const int launches = dir_test_consensus_launches;
+  consensus_guard_selection_t in_cooldown;
+  tt_ptr_op(guards_choose_consensus_guard(&state, &in_cooldown), OP_EQ, NULL);
+  tt_int_op(in_cooldown.status, OP_EQ, CONSENSUS_GUARD_COOLDOWN);
+  if (n_bridges == 1) {
+    tt_u64_op(in_cooldown.retry_after_msec, OP_GE, 30000);
+    tt_u64_op(in_cooldown.retry_after_msec, OP_LE, 60000);
+  } else {
+    tt_u64_op(in_cooldown.retry_after_msec, OP_EQ, 600000);
+  }
+  const time_t retry_at = start +
+    (in_cooldown.retry_after_msec + 999) / 1000;
+  /* Drive every periodic opportunity, including no-connection deferrals. */
+  for (; now < retry_at; ++now) {
+    update_approx_time(now);
+    monotime_coarse_set_mock_time_nsec((now - start + UINT64_C(1)) *
+                                     1000000000);
+    update_networkstatus_downloads(now);
+    tt_ptr_op(dir_test_consensus_conn, OP_EQ, NULL);
+  }
+  tt_int_op(dir_test_consensus_launches, OP_EQ, launches);
+  monotime_coarse_set_mock_time_nsec((retry_at - start + UINT64_C(1)) *
+                                   1000000000);
+  update_approx_time(retry_at);
+  update_networkstatus_downloads(retry_at);
+  tt_assert(dir_test_consensus_conn && dir_test_consensus_conn->guard_state);
+  options->DisableNetwork = 1;
+  connection_mark_for_close(TO_CONN(dir_test_consensus_conn));
+  close_closeable_connections();
+  dir_test_consensus_conn = NULL;
+  options->DisableNetwork = 0;
+
+  /* Real OR failures must still permit configured nonprimary failover. */
+  SMARTLIST_FOREACH_BEGIN(gs->primary_entry_guards, entry_guard_t *, g) {
+    /* Model a newly started OR connection, independent of directory time. */
+    g->last_tried_to_connect = approx_time();
+    state = circuit_guard_state_new(g, GUARD_CIRC_STATE_USABLE_ON_COMPLETION,
+                                    NULL);
+    channel_t chan;
+    memset(&chan, 0, sizeof(chan));
+    chan.state = CHANNEL_STATE_OPENING;
+    chan.establishment_guard = entry_guard_handle_from_state(state);
+    channel_note_establishment_failure(&chan);
+    entry_guard_cancel(&state);
+    tt_int_op(g->is_reachable, OP_EQ, GUARD_REACHABLE_NO);
+  } SMARTLIST_FOREACH_END(g);
+  const node_t *selected = guards_choose_consensus_guard(&state, &in_cooldown);
+  tt_int_op(in_cooldown.status, OP_NE, CONSENSUS_GUARD_COOLDOWN);
+  if (n_bridges > 1) {
+    tt_assert(selected && state);
+    entry_guard_t *spare = entry_guard_handle_get(state->guard);
+    tt_assert(!spare->is_primary);
+    entry_guard_note_directory_attempt(state, NULL,
+                                     DIR_PURPOSE_FETCH_CONSENSUS);
+    tt_u64_op(spare->next_consensus_attempt_msec, OP_GT,
+              monotime_coarse_absolute_msec());
+    entry_guard_cancel(&state);
+    tt_ptr_op(guards_choose_consensus_guard(&state, &in_cooldown),
+              OP_EQ, NULL);
+    tt_int_op(in_cooldown.status, OP_EQ, CONSENSUS_GUARD_COOLDOWN);
+
+    /* Preserve the separate descriptorless-primary reproduction: an OR
+     * handshake is healthy but readiness can still wait on its descriptor. */
+    entry_guard_t *primary = smartlist_get(gs->primary_entry_guards, 0);
+    state = circuit_guard_state_new(primary,
+                              GUARD_CIRC_STATE_USABLE_ON_COMPLETION, NULL);
+    entry_guard_succeeded(&state);
+    entry_guard_cancel(&state);
+    node_t *primary_node = (node_t *)node_get_by_id(primary->identity);
+    routerinfo_t *saved_ri = primary_node->ri;
+    primary_node->ri = NULL;
+    missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 2, 3);
+    tt_assert(missing);
+    tt_int_op(primary->is_reachable, OP_EQ, GUARD_REACHABLE_YES);
+    primary_node->ri = saved_ri;
+    tor_free(missing);
+    missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 3, 3);
+    tt_ptr_op(missing, OP_EQ, NULL);
+  } else {
+    tt_ptr_op(selected, OP_EQ, NULL);
+    /* Exhaustion must never send bridge users to public fallback mirrors. */
+    tor_addr_t addr;
+    tor_addr_parse(&addr, "192.0.2.1");
+    clear_dir_servers();
+    dir_server_add(fallback_dir_server_new(&addr, 80, 9001, NULL,
+                                          "test fallback id!!!!", 1));
+    directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+        ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+        DL_WANT_ANY_DIRSERVER);
+    tt_ptr_op(dir_test_consensus_conn, OP_EQ, NULL);
+    clear_dir_servers();
+    update_approx_time(start + 1201);
+    tt_int_op(should_delay_dir_fetches(options, NULL), OP_EQ, 0);
+    monotime_coarse_set_mock_time_nsec(UINT64_C(1202000000000));
+    tt_assert(guards_choose_dirguard(DIR_PURPOSE_FETCH_CONSENSUS, &state));
+  }
+
+ done:
+  options->DisableNetwork = 1;
+  if (dir_test_consensus_conn) {
+    if (!dir_test_consensus_conn->base_.marked_for_close)
+      connection_mark_for_close(TO_CONN(dir_test_consensus_conn));
+    close_closeable_connections();
+    dir_test_consensus_conn = NULL;
+  }
+  if (state)
+    entry_guard_cancel(&state);
+  tor_free(missing);
+  for (int i = 0; i < n_bridges; ++i) {
+    node_t *node = smartlist_get(guard_test_nodes, i);
+    node->ri = NULL;
+  }
+  UNMOCK(directory_initiate_request_impl);
+  UNMOCK(networkstatus_get_latest_consensus_by_flavor);
+  entry_guards_free_all();
+  bridges_free_all();
+  monotime_disable_test_mocking();
+  dir_test_cleanup_connections(dispatcher);
+}
+
+static smartlist_t *consensus_bootstrap_guards;
+static int consensus_bootstrap_mirrors;
+
+static int
+consensus_retry_bootstrapping(time_t now)
+{
+  (void)now;
+  return 1;
+}
+
+/* Model synchronous local launch failure. Even without a connection or its
+ * later callback, both the attempt schedule and guard cooldown advance. */
+static void
+consensus_bootstrap_request(directory_request_t *req)
+{
+  if (req->guard_state) {
+    entry_guard_t *g = entry_guard_handle_get(req->guard_state->guard);
+    tt_assert(g);
+    tt_u64_op(g->next_consensus_attempt_msec, OP_GT,
+              monotime_coarse_absolute_msec());
+    tt_assert(!smartlist_contains(consensus_bootstrap_guards, g));
+    smartlist_add(consensus_bootstrap_guards, g);
+    entry_guard_cancel(&req->guard_state);
+  } else {
+    ++consensus_bootstrap_mirrors;
+  }
+ done:
+  ;
+}
+
+/* Successful refreshes on a fast network must not inherit the production
+ * ten-minute interval. Success still preserves the configured short limit. */
+static void
+test_entry_guard_consensus_testing_interval(void *arg)
+{
+  const struct testcase_t *testcase = arg;
+  const bool bridge = testcase->setup_data != NULL;
+  node_t *bridge_node = smartlist_get(guard_test_nodes, 0);
+  routerinfo_t ri;
+  memset(&ri, 0, sizeof(ri));
+  or_options_t *options = get_options_mutable();
+  options->TestingTorNetwork = 1;
+  options->TestingConsensusGuardAttemptInterval = 1;
+  options->NumPrimaryGuards = 1;
+  options->NumDirectoryGuards = 1;
+  circuit_guard_state_t *state = NULL;
+  if (bridge) {
+    options->UseBridges = 1;
+    mark_bridge_list();
+    char line[128];
+    tor_snprintf(line, sizeof(line), "4.2.2.2:1234 %s",
+                 hex_str(bridge_node->identity, DIGEST_LEN));
+    bridge_add_from_config(parse_bridge_line(line));
+    ri.purpose = ROUTER_PURPOSE_BRIDGE;
+    tor_addr_from_ipv4h(&ri.ipv4_addr, 0x04020202);
+    ri.ipv4_orport = 1234;
+    memcpy(ri.cache_info.identity_digest, bridge_node->identity, DIGEST_LEN);
+    bridge_node->ri = &ri;
+  }
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  const node_t *primary = guards_choose_consensus_guard(&state, NULL);
+  tt_assert(primary);
+  for (unsigned i = 1; i <= 5; ++i) {
+    monotime_coarse_set_mock_time_nsec(i * UINT64_C(1000000000));
+    if (i > 1) {
+      tt_assert(!entry_guard_consensus_is_in_cooldown(primary->identity));
+      tt_ptr_op(guards_choose_consensus_guard(&state, NULL), OP_EQ, primary);
+    }
+    entry_guard_note_directory_attempt(state, NULL,
+                                       DIR_PURPOSE_FETCH_CONSENSUS);
+    entry_guard_cancel(&state);
+    entry_guards_note_consensus_success();
+    tt_assert(entry_guard_consensus_is_in_cooldown(primary->identity));
+  }
+ done:
+  if (state)
+    entry_guard_cancel(&state);
+  if (bridge) {
+    bridge_node->ri = NULL;
+    entry_guards_free_all();
+    bridges_free_all();
+  }
+  monotime_disable_test_mocking();
+}
+
+static void
+test_entry_guard_consensus_bootstrap(void *arg)
+{
+  (void)arg;
+  void *dispatcher = dir_test_setup_connections();
+  or_options_t *options = get_options_mutable();
+  options->UseEntryGuards = 1;
+  options->NumPrimaryGuards = 3;
+  options->NumDirectoryGuards = 2;
+  tor_addr_t addr;
+  tor_addr_parse(&addr, "192.0.2.1");
+  clear_dir_servers();
+  dir_server_add(fallback_dir_server_new(&addr, 80, 9001, NULL,
+                                        "test fallback id!!!!", 1));
+  consensus_bootstrap_guards = smartlist_new();
+  consensus_bootstrap_mirrors = 0;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  MOCK(directory_initiate_request_impl, consensus_bootstrap_request);
+  MOCK(networkstatus_consensus_is_bootstrapping,
+       consensus_retry_bootstrapping);
+  MOCK(router_have_minimum_dir_info, dir_test_have_minimum_info);
+  const time_t start = time(NULL);
+  networkstatus_reset_download_failures();
+  options->FetchServerDescriptors = 0;
+  update_networkstatus_downloads(start);
+  tt_int_op(smartlist_len(consensus_bootstrap_guards), OP_EQ, 0);
+  options->FetchServerDescriptors = 1;
+  for (time_t now = start; now < start + 599; ++now) {
+    update_approx_time(now);
+    /* Frozen monotonic time proves no document reset revives a guard. */
+    update_networkstatus_downloads(now);
+  }
+  tt_int_op(smartlist_len(consensus_bootstrap_guards), OP_EQ, 3);
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 0);
+  download_status_t *authority_dl =
+    networkstatus_get_dl_status_by_flavor_bootstrap(0 /* authority */);
+  download_status_t *fallback_dl =
+    networkstatus_get_dl_status_by_flavor_bootstrap(1 /* fallback */);
+  /* Only the three committed requests count, despite repeated deferrals. */
+  tt_int_op(authority_dl->n_download_attempts +
+            fallback_dl->n_download_attempts, OP_EQ, 3);
+  tt_i64_op(authority_dl->next_attempt_at, OP_LE, start + 599);
+  tt_i64_op(fallback_dl->next_attempt_at, OP_LE, start + 599);
+  /* A flavor switch cannot evade the shared attempt interval. */
+  directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+                ROUTER_PURPOSE_GENERAL, "ns", PDS_RETRY_IF_NO_SERVERS,
+                DL_WANT_ANY_DIRSERVER);
+  directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+                ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+                DL_WANT_ANY_DIRSERVER);
+  tt_int_op(smartlist_len(consensus_bootstrap_guards), OP_EQ, 3);
+
+  /* Expiry resumes downloads without resetting either backoff schedule. */
+  smartlist_clear(consensus_bootstrap_guards);
+  update_approx_time(start + 600);
+  monotime_coarse_set_mock_time_nsec(UINT64_C(601000000000));
+  update_networkstatus_downloads(start + 600);
+  tt_int_op(smartlist_len(consensus_bootstrap_guards), OP_GT, 0);
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 0);
+
+ done:
+  UNMOCK(directory_initiate_request_impl);
+  UNMOCK(networkstatus_consensus_is_bootstrapping);
+  UNMOCK(router_have_minimum_dir_info);
+  smartlist_free(consensus_bootstrap_guards);
+  clear_dir_servers();
+  entry_guards_free_all();
+  monotime_disable_test_mocking();
+  dir_test_cleanup_connections(dispatcher);
+}
+
+static networkstatus_t *
+consensus_retry_no_live_consensus(time_t now, int flavor)
+{
+  (void)now;
+  (void)flavor;
+  return NULL;
+}
+
+/* Stale contact information is not a reason to permanently suppress
+ * bootstrap recovery. Cooldowns and pending attempts still are. */
+static void
+test_entry_guard_consensus_exhausted(void *arg)
+{
+  (void)arg;
+  void *dispatcher = dir_test_setup_connections();
+  or_options_t *options = get_options_mutable();
+  options->UseEntryGuards = 1;
+  options->NumPrimaryGuards = 3;
+  options->NumDirectoryGuards = 2;
+  circuit_guard_state_t *state = NULL;
+  consensus_guard_selection_t selection;
+  guard_selection_t *gs = get_guard_selection_info();
+  entry_guards_update_primary(gs);
+  SMARTLIST_FOREACH_BEGIN(gs->sampled_entry_guards, entry_guard_t *, g) {
+    g->last_tried_to_connect = approx_time();
+    entry_guards_note_guard_failure(gs, g);
+  } SMARTLIST_FOREACH_END(g);
+  MOCK(networkstatus_get_reasonably_live_consensus,
+       consensus_retry_no_live_consensus);
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  tor_addr_t addr;
+  tor_addr_parse(&addr, "192.0.2.1");
+  clear_dir_servers();
+  dir_server_add(fallback_dir_server_new(&addr, 80, 9001, NULL,
+                                        "test fallback id!!!!", 1));
+  dir_server_add(trusted_dir_server_new("test", "192.0.2.3",
+      80, 9001, NULL, "test authority id!!!",
+      "test authority v3!!!", V3_DIRINFO, 1));
+  consensus_bootstrap_guards = smartlist_new();
+  consensus_bootstrap_mirrors = 0;
+  MOCK(directory_initiate_request_impl, consensus_bootstrap_request);
+  tt_ptr_op(guards_choose_consensus_guard(&state, &selection), OP_EQ, NULL);
+  tt_int_op(selection.status, OP_EQ, CONSENSUS_GUARD_UNAVAILABLE);
+  tt_u64_op(selection.retry_after_msec, OP_EQ, 0);
+  directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+      ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+      DL_WANT_ANY_DIRSERVER);
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 1);
+  directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+      ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+      DL_WANT_AUTHORITY);
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 2);
+
+  /* Recover a primary, and consume its turn. Even stale consensuses must
+   * not let either bootstrap schedule bypass an otherwise usable guard. */
+  entry_guard_t *primary = smartlist_get(gs->primary_entry_guards, 0);
+  primary->is_reachable = GUARD_REACHABLE_YES;
+  primary->is_usable_filtered_guard = 1;
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  entry_guard_note_directory_attempt(state, NULL, DIR_PURPOSE_FETCH_CONSENSUS);
+  entry_guard_cancel(&state);
+  tt_ptr_op(guards_choose_consensus_guard(&state, &selection), OP_EQ, NULL);
+  tt_int_op(selection.status, OP_EQ, CONSENSUS_GUARD_COOLDOWN);
+  tt_u64_op(selection.retry_after_msec, OP_EQ, 600000);
+  for (int i = 0; i < 2; ++i) {
+    directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+        ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+        i ? DL_WANT_AUTHORITY : DL_WANT_ANY_DIRSERVER);
+  }
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 2);
+
+  entry_guards_note_guard_failure(gs, primary);
+  entry_guard_t *spare = NULL;
+  SMARTLIST_FOREACH_BEGIN(gs->sampled_entry_guards, entry_guard_t *, g) {
+    if (!g->is_primary) {
+      spare = g;
+      break;
+    }
+  } SMARTLIST_FOREACH_END(g);
+  tt_assert(spare);
+  spare->is_reachable = GUARD_REACHABLE_YES;
+  spare->is_usable_filtered_guard = 1;
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  circuit_guard_state_t *pending = NULL;
+  tt_ptr_op(guards_choose_consensus_guard(&pending, &selection), OP_EQ, NULL);
+  tt_int_op(selection.status, OP_EQ, CONSENSUS_GUARD_PENDING);
+  tt_u64_op(selection.retry_after_msec, OP_EQ, 0);
+  for (int i = 0; i < 2; ++i) {
+    directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+        ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+        i ? DL_WANT_AUTHORITY : DL_WANT_ANY_DIRSERVER);
+  }
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 2);
+ done:
+  if (state)
+    entry_guard_cancel(&state);
+  UNMOCK(directory_initiate_request_impl);
+  UNMOCK(networkstatus_get_reasonably_live_consensus);
+  monotime_disable_test_mocking();
+  smartlist_free(consensus_bootstrap_guards);
+  clear_dir_servers();
+  entry_guards_free_all();
   dir_test_cleanup_connections(dispatcher);
 }
 
@@ -4159,7 +4960,7 @@ test_entry_guard_establishment_pt_registration(void *arg)
                      "ClientTransportPlugin", "other socks5 127.0.0.1:9998");
   control_event_bootstrap(BOOTSTRAP_STATUS_STARTING, 0);
   MOCK(tor_connect_socket, establishment_socket_failure);
-  MOCK(directory_initiate_request, pt_retry_directory_request);
+  MOCK(directory_initiate_request_impl, pt_retry_directory_request);
   bridge_retry_chan = NULL;
   bridge_retry_state = NULL;
   connect_attempts = pt_retry_requests[0] = pt_retry_requests[1] = 0;
@@ -4279,7 +5080,7 @@ test_entry_guard_establishment_pt_registration(void *arg)
     process_free(mp->process);
   pt_free_all();
   smartlist_free(names);
-  UNMOCK(directory_initiate_request);
+  UNMOCK(directory_initiate_request_impl);
   UNMOCK(tor_connect_socket);
   entry_guards_free_all();
   bridges_free_all();
@@ -4781,6 +5582,45 @@ test_entry_guard_establishment_socket_completion(void *arg)
   dir_test_cleanup_connections(dispatcher);
 }
 
+/* A spare slot first uses an existing primary outside NumDirectoryGuards.
+ * Cooling or promoting that slot must not expose another sampled guard. */
+static void
+test_entry_guard_consensus_unused_primary(void *arg)
+{
+  (void)arg;
+  or_options_t *options = get_options_mutable();
+  options->NumPrimaryGuards = 3;
+  options->NumDirectoryGuards = 2;
+  guard_selection_t *gs = get_guard_selection_info();
+  circuit_guard_state_t *state = NULL;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  entry_guards_update_primary(gs);
+  entry_guard_t *unused = smartlist_get(gs->primary_entry_guards, 2);
+  for (int i = 0; i < 3; ++i) {
+    tt_assert(guards_choose_consensus_guard(&state, NULL));
+    entry_guard_t *guard = entry_guard_handle_get(state->guard);
+    tt_assert(guard->is_primary);
+    if (i == 2)
+      tt_ptr_op(guard, OP_EQ, unused);
+    entry_guard_note_directory_attempt(state, NULL,
+                                       DIR_PURPOSE_FETCH_CONSENSUS);
+    entry_guard_cancel(&state);
+  }
+  tt_ptr_op(entry_guard_handle_get(gs->consensus_spare), OP_EQ, unused);
+  consensus_guard_selection_t selection;
+  tt_ptr_op(guards_choose_consensus_guard(&state, &selection), OP_EQ, NULL);
+  tt_int_op(selection.status, OP_EQ, CONSENSUS_GUARD_COOLDOWN);
+  /* Moving the spare into the preferred subset must not open a new slot. */
+  options->NumDirectoryGuards = 3;
+  tt_ptr_op(guards_choose_consensus_guard(&state, &selection), OP_EQ, NULL);
+  tt_ptr_op(entry_guard_handle_get(gs->consensus_spare), OP_EQ, unused);
+ done:
+  if (state)
+    entry_guard_cancel(&state);
+  monotime_disable_test_mocking();
+}
+
 static const struct testcase_setup_t upgrade_circuits = {
   upgrade_circuits_setup, upgrade_circuits_cleanup
 };
@@ -4811,10 +5651,30 @@ static const struct testcase_setup_t upgrade_circuits = {
 #endif /* !defined(COCCI) */
 
 struct testcase_t entrynodes_tests[] = {
+  EN_TEST_BASE(consensus_unused_primary, TT_FORK, &guard_test_network, NULL),
+  EN_TEST_BASE(consensus_cooldown, TT_FORK, &guard_test_network, NULL),
+  EN_TEST_BASE(consensus_bootstrap, TT_FORK, &guard_test_network, NULL),
+  EN_TEST_BASE(consensus_exhausted, TT_FORK, &guard_test_network, NULL),
+  EN_TEST_BASE(consensus_bridge_retry, TT_FORK, &guard_test_network, NULL),
+  { "consensus_snowflake_retry", test_entry_guard_consensus_bridge_retry,
+    TT_FORK, &guard_test_network, (void *)"snowflake" },
+  { "consensus_bridge_failover", test_entry_guard_consensus_bridge_retry,
+    TT_FORK, &guard_test_network, (void *)"three" },
+  EN_TEST_BASE(consensus_primary_failure, TT_FORK, &guard_test_network, NULL),
+  EN_TEST_BASE(consensus_testing_interval, TT_FORK, &guard_test_network, NULL),
+  { "consensus_single_bridge_testing_interval",
+    test_entry_guard_consensus_testing_interval,
+    TT_FORK, &guard_test_network, (void *)"bridge" },
+  EN_TEST_BASE(consensus_fallback_identity, TT_FORK,
+               &guard_test_network, NULL),
+  { "consensus_bridge_slow_failover", test_entry_guard_consensus_bridge_retry,
+    TT_FORK, &guard_test_network, (void *)"slow" },
   NO_PREFIX_TEST(node_preferred_orport),
   NO_PREFIX_TEST(entry_guard_describe),
 
   EN_TEST(randomize_time),
+  EN_TEST_BASE(consensus_prelaunch_failure, TT_FORK,
+               &guard_test_network, NULL),
   EN_TEST(encode_for_state_minimal),
   EN_TEST(encode_for_state_maximal),
   EN_TEST(parse_from_state_minimal),

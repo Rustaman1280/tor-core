@@ -32,6 +32,7 @@
 #include "core/or/or.h"
 #include "feature/dirauth/dirvote.h"
 #include "feature/nodelist/nodelist.h"
+#include "feature/nodelist/authcert.h"
 #include "feature/nodelist/routerlist.h"
 #include "feature/dirparse/authcert_parse.h"
 #include "feature/dirparse/ns_parse.h"
@@ -460,6 +461,77 @@ dir_common_construct_vote_3(networkstatus_t **vote, authority_cert_t *cert,
   return 0;
 }
 
+/** Build a signed microdescriptor consensus using the authority fixture. */
+void
+dir_common_construct_consensus(char **consensus_text_md, time_t now)
+{
+  networkstatus_t *vote = NULL;
+  networkstatus_t *v1 = NULL, *v2 = NULL, *v3 = NULL;
+  networkstatus_voter_info_t *voter = NULL;
+  authority_cert_t *cert1=NULL, *cert2=NULL, *cert3=NULL;
+  crypto_pk_t *sign_skey_1=NULL, *sign_skey_2=NULL, *sign_skey_3=NULL;
+  crypto_pk_t *sign_skey_leg=NULL;
+  smartlist_t *votes = NULL;
+  int n_vrs;
+
+  tt_assert(!dir_common_authority_pk_init(&cert1, &cert2, &cert3,
+                                          &sign_skey_1, &sign_skey_2,
+                                          &sign_skey_3));
+  sign_skey_leg = pk_generate(4);
+
+  dir_common_construct_vote_1(&vote, cert1, sign_skey_1,
+                              &dir_common_gen_routerstatus_for_v3ns,
+                              &v1, &n_vrs, now, 1);
+  networkstatus_vote_free(vote);
+  tt_assert(v1);
+  tt_int_op(n_vrs, OP_EQ, 4);
+  tt_int_op(smartlist_len(v1->routerstatus_list), OP_EQ, 4);
+
+  dir_common_construct_vote_2(&vote, cert2, sign_skey_2,
+                              &dir_common_gen_routerstatus_for_v3ns,
+                              &v2, &n_vrs, now, 1);
+  networkstatus_vote_free(vote);
+  tt_assert(v2);
+  tt_int_op(n_vrs, OP_EQ, 4);
+  tt_int_op(smartlist_len(v2->routerstatus_list), OP_EQ, 4);
+
+  dir_common_construct_vote_3(&vote, cert3, sign_skey_3,
+                              &dir_common_gen_routerstatus_for_v3ns,
+                              &v3, &n_vrs, now, 1);
+
+  tt_assert(v3);
+  tt_int_op(n_vrs, OP_EQ, 4);
+  tt_int_op(smartlist_len(v3->routerstatus_list), OP_EQ, 4);
+  networkstatus_vote_free(vote);
+  votes = smartlist_new();
+  smartlist_add(votes, v1);
+  smartlist_add(votes, v2);
+  smartlist_add(votes, v3);
+
+  *consensus_text_md = networkstatus_compute_consensus(votes, 3,
+                                                   cert1->identity_key,
+                                                   sign_skey_1,
+                                                   "AAAAAAAAAAAAAAAAAAAA",
+                                                   sign_skey_leg,
+                                                   FLAV_MICRODESC);
+
+  tt_assert(*consensus_text_md);
+
+ done:
+  tor_free(voter);
+  networkstatus_vote_free(v1);
+  networkstatus_vote_free(v2);
+  networkstatus_vote_free(v3);
+  smartlist_free(votes);
+  authority_cert_free(cert1);
+  authority_cert_free(cert2);
+  authority_cert_free(cert3);
+  crypto_pk_free(sign_skey_1);
+  crypto_pk_free(sign_skey_2);
+  crypto_pk_free(sign_skey_3);
+  crypto_pk_free(sign_skey_leg);
+}
+
 /** Dummy Tor state used in unittests. */
 or_state_t *guard_test_state = NULL;
 or_state_t *
@@ -665,6 +737,43 @@ guard_test_mutable_node(const char *digest)
   return (node_t *)guard_test_node_by_id(digest);
 }
 
+dir_connection_t *dir_test_consensus_conn;
+int dir_test_consensus_launches;
+
+/* Supply only the remote request boundary; selection, scheduling, response
+ * parsing, and failed-request cleanup remain real. */
+void
+dir_test_consensus_request(directory_request_t *req)
+{
+  if (req->dir_purpose != DIR_PURPOSE_FETCH_CONSENSUS) {
+    if (req->guard_state)
+      entry_guard_cancel(&req->guard_state);
+    return;
+  }
+  tor_assert(!dir_test_consensus_conn);
+  ++dir_test_consensus_launches;
+  dir_connection_t *dir = dir_connection_new(AF_INET);
+  dir_test_consensus_conn = dir;
+  dir->guard_state = req->guard_state;
+  req->guard_state = NULL;
+  dir->base_.purpose = req->dir_purpose;
+  dir->base_.state = DIR_CONN_STATE_CLIENT_READING;
+  dir->requested_resource = tor_strdup(req->resource);
+  dir->base_.address = tor_strdup("192.0.2.1");
+  memcpy(dir->identity_digest, req->routerstatus ?
+         req->routerstatus->identity_digest : req->digest, DIGEST_LEN);
+  smartlist_t *connections = get_connection_array();
+  dir->base_.conn_array_index = smartlist_len(connections);
+  smartlist_add(connections, TO_CONN(dir));
+}
+
 const struct testcase_setup_t guard_test_network = {
   guard_test_network_setup, guard_test_network_cleanup
 };
+
+networkstatus_t *
+guard_test_latest_consensus(consensus_flavor_t flavor)
+{
+  (void)flavor;
+  return guard_test_consensus;
+}

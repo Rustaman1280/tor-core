@@ -1288,8 +1288,13 @@ directory_initiate_request(directory_request_t *request)
   tor_assert(request);
   if (request->indirection == DIRIND_ONEHOP &&
       request->router_purpose != ROUTER_PURPOSE_BRIDGE) {
-    entry_guard_note_directory_attempt(request->guard_state, NULL,
-                                       request->dir_purpose);
+    const char *identity = request->routerstatus ?
+      request->routerstatus->identity_digest : request->digest;
+    const node_t *node = get_options()->UseBridges ?
+      node_get_by_id(identity) : NULL;
+    const bool bridge_dir_request = node && node_is_a_configured_bridge(node);
+    entry_guard_note_directory_attempt(request->guard_state,
+        bridge_dir_request ? identity : NULL, request->dir_purpose);
   }
   directory_initiate_request_impl(request);
 }

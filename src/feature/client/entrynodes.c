@@ -4156,6 +4156,21 @@ guards_choose_consensus_guard(circuit_guard_state_t **guard_state_out,
   return directory_guard_selected(chosen, NULL, guard_state_out);
 }
 
+/** Index non-consensus bootstrap documents independently: alternating
+ * certificate and descriptor requests must not keep hitting the same failing
+ * bridge for each document type. */
+static int
+bridge_dir_attempt_index(uint8_t purpose)
+{
+  switch (purpose) {
+    case DIR_PURPOSE_FETCH_CERTIFICATE: return 0;
+    case DIR_PURPOSE_FETCH_MICRODESC: return 1;
+    case DIR_PURPOSE_FETCH_SERVERDESC: return 2;
+    case DIR_PURPOSE_FETCH_EXTRAINFO: return 3;
+    default: return -1;
+  }
+}
+
 /** Record a committed directory launch, including synchronous failures.
  * Hinted bridge requests have no selection state: account for them by their
  * configured bridge identity without creating state or confirming a guard.
@@ -4165,7 +4180,6 @@ entry_guard_note_directory_attempt(circuit_guard_state_t *state,
                                    const char *bridge_identity,
                                    uint8_t dir_purpose)
 {
-  (void)bridge_identity;
   entry_guard_t *guard = state ? entry_guard_handle_get(state->guard) : NULL;
   if (dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS) {
     if (guard) {
@@ -4188,7 +4202,50 @@ entry_guard_note_directory_attempt(circuit_guard_state_t *state,
     }
     return;
   }
+  static uint64_t attempt_serial;
+  const int idx = bridge_dir_attempt_index(dir_purpose);
+  if (idx < 0)
+    return;
+  if (!state && bridge_identity && get_options()->UseBridges) {
+    guard = get_sampled_guard_with_id(get_guard_selection_info(),
+                                      (const uint8_t *)bridge_identity);
+  }
+  if (guard && guard->in_selection->type == GS_TYPE_BRIDGE)
+    guard->last_bridge_dir_attempt[idx] = ++attempt_serial;
+}
 
+/** Distribute each document type's requests across usable configured bridges.
+ * Prefer primary, then confirmed, then sampled order for never-tried bridges
+ * and other ties. This bounds exposure to the configured bridge set and gives
+ * a usable nonprimary a turn even when primaries fail directory requests.
+ * Rotation includes successful requests: attempt ordering provides failover
+ * without classifying document responses as bridge reachability failures.
+ * Keep microdescriptor restrictions and all traffic reachability unchanged. */
+static const node_t *
+guards_choose_bridge_dirguard(guard_selection_t *gs, int idx,
+                             entry_guard_restriction_t *rst,
+                             circuit_guard_state_t **guard_state_out)
+{
+  entry_guard_t *chosen = NULL;
+  *guard_state_out = NULL;
+  if (!gs->primary_guards_up_to_date)
+    entry_guards_update_primary(gs);
+  entry_guards_expand_sample(gs);
+  smartlist_t *candidates = directory_guard_candidates(gs);
+  SMARTLIST_FOREACH_BEGIN(candidates, entry_guard_t *, guard) {
+    if ((!guard->is_primary && guard->is_pending) ||
+        !entry_guard_obeys_restriction(guard, rst))
+      continue;
+    if (!chosen || guard->last_bridge_dir_attempt[idx] <
+                   chosen->last_bridge_dir_attempt[idx])
+      chosen = guard;
+  } SMARTLIST_FOREACH_END(guard);
+  smartlist_free(candidates);
+  if (!chosen) {
+    entry_guard_restriction_free(rst);
+    return NULL;
+  }
+  return directory_guard_selected(chosen, rst, guard_state_out);
 }
 
 /** Helper: pick a directory guard appropriate for the document purpose. */
@@ -4207,7 +4264,12 @@ guards_choose_dirguard(uint8_t dir_purpose,
     rst = guard_create_dirserver_md_restriction();
   }
 
-  if (entry_guard_pick_for_circuit(get_guard_selection_info(),
+  guard_selection_t *gs = get_guard_selection_info();
+  const int idx = bridge_dir_attempt_index(dir_purpose);
+  if (gs->type == GS_TYPE_BRIDGE && idx >= 0)
+    return guards_choose_bridge_dirguard(gs, idx, rst, guard_state_out);
+
+  if (entry_guard_pick_for_circuit(gs,
                                    GUARD_USAGE_DIRGUARD,
                                    rst,
                                    &r,

@@ -153,6 +153,9 @@ struct entry_guard_t {
   /** Earliest next consensus attempt, in coarse monotonic milliseconds.
    * Zero means never attempted. Shared by consensus flavors, not persisted. */
   uint64_t next_consensus_attempt_msec;
+  /** Launch ordering for bridge certificate, microdescriptor, server
+   * descriptor and extrainfo requests. Independent of traffic reachability. */
+  uint64_t last_bridge_dir_attempt[4];
   /** How reachable do we consider this guard to be? One of
    * GUARD_REACHABLE_NO, GUARD_REACHABLE_YES, or GUARD_REACHABLE_MAYBE. */
   unsigned is_reachable : 2;

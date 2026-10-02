@@ -7447,6 +7447,115 @@ test_dir_parse_family_cert(void *arg)
   { #name "_" arg, test_dir_##name, (flags), &passthrough_setup, (void*) arg }
 #endif /* !defined(COCCI) */
 
+/* Exercise fulfillment separately from certificate parsing, with real signed
+ * certificate bodies. Partial success must back off only missing documents. */
+static void
+test_dir_bridge_certificate_fulfillment(void *arg)
+{
+  const char *mode = arg;
+  const bool http_error = strstr(mode, "http_error") != NULL;
+  const bool cached = strstr(mode, "cached") != NULL;
+  const bool pairs = strstr(mode, "pairs") != NULL;
+  const bool complete = strstr(mode, "complete") != NULL;
+  const bool partial = strstr(mode, "partial") != NULL;
+  const bool expired = strstr(mode, "expired") != NULL;
+  void *dispatcher = dir_test_setup_connections();
+  get_options_mutable()->UseBridges = 1;
+  get_options_mutable()->DisableNetwork = 1;
+  MOCK(router_have_minimum_dir_info, dir_test_have_minimum_info);
+  authority_cert_t *cert = authority_cert_parse_from_string(
+                          AUTHORITY_CERT_1, strlen(AUTHORITY_CERT_1), NULL);
+  dir_connection_t *conn = NULL;
+  char *response = NULL, *resource = NULL;
+  tt_assert(cert);
+  clear_dir_servers();
+  dir_server_add(trusted_dir_server_new("test", "192.0.2.3", 80, 9001,
+      NULL, "test authority id!!!", cert->cache_info.identity_digest,
+      V3_DIRINFO, 1));
+  if (cached) {
+    tt_int_op(trusted_dirs_load_certs_from_string(AUTHORITY_CERT_1,
+                  TRUSTED_DIRS_CERTS_SRC_FROM_STORE, 0, NULL), OP_EQ, 0);
+    /* Initialize both retry schedules while the cached certificate is valid.
+     * No fetch is needed: this is the only configured authority. */
+    get_options_mutable()->UseBridges = 0;
+    get_options_mutable()->DisableNetwork = 0;
+    authority_certs_fetch_missing(NULL, cert->cache_info.published_on + 1,
+                                 NULL);
+    get_options_mutable()->UseBridges = 1;
+    get_options_mutable()->DisableNetwork = 1;
+  }
+  update_approx_time(expired ? cert->expires + 1 :
+                              cert->cache_info.published_on + 1);
+  char id[HEX_DIGEST_LEN + 1], sk[HEX_DIGEST_LEN + 1];
+  base16_encode(id, sizeof(id), cert->cache_info.identity_digest, DIGEST_LEN);
+  base16_encode(sk, sizeof(sk), cert->signing_key_digest, DIGEST_LEN);
+  const char *missing = "0000000000000000000000000000000000000000";
+  const char *first = complete || partial || expired ? id : missing;
+  if (pairs)
+    tor_asprintf(&resource, "fp-sk/%s-%s%s%s%s%s", first, sk,
+                 partial ? "+" : "", partial ? missing : "",
+                 partial ? "-" : "", partial ? sk : "");
+  else
+    tor_asprintf(&resource, "fp/%s%s%s", first,
+                 partial ? "+" : "", partial ? missing : "");
+  conn = dir_connection_new(AF_INET);
+  conn->base_.purpose = DIR_PURPOSE_FETCH_CERTIFICATE;
+  conn->base_.state = DIR_CONN_STATE_CLIENT_READING;
+  conn->base_.address = tor_strdup("192.0.2.1");
+  conn->requested_resource = tor_strdup(resource);
+  const char *body = strstr(mode, "empty") ? "" : AUTHORITY_CERT_1;
+  tor_asprintf(&response, "HTTP/1.0 %s\r\nContent-Length: %lu\r\n\r\n%s",
+               http_error ? "404 Not Found" : "200 OK",
+               (unsigned long)strlen(body), body);
+  buf_add(conn->base_.inbuf, response, strlen(response));
+  setup_full_capture_of_logs(LOG_INFO);
+  tt_int_op(connection_dir_reached_eof(conn), OP_EQ, 0);
+  close_closeable_connections();
+  conn = NULL;
+  if (cached) {
+    download_status_t *dl = pairs ?
+      download_status_for_authority_id_and_sk(cert->cache_info.identity_digest,
+                                              cert->signing_key_digest) :
+      id_only_download_status_for_authority_id(
+                                          cert->cache_info.identity_digest);
+    tt_assert(dl);
+    tt_int_op(download_status_get_n_failures(dl), OP_EQ, expired ? 1 : 0);
+    if (expired) {
+      tt_int_op(dl->last_backoff_position, OP_EQ, 1);
+      tt_assert(!download_status_is_ready(dl, approx_time()));
+    }
+  }
+  if (complete) {
+    expect_log_msg_containing("Successfully loaded certificates from fetch.");
+  } else {
+    expect_no_log_msg_containing(
+                              "Successfully loaded certificates from fetch.");
+  }
+  if (partial) {
+    tt_assert(authority_cert_get_by_digests(cert->cache_info.identity_digest,
+                                          cert->signing_key_digest));
+    download_status_t *dl = id_only_download_status_for_authority_id(
+                                         cert->cache_info.identity_digest);
+    tt_assert(dl);
+    tt_int_op(download_status_get_n_failures(dl), OP_EQ, 0);
+  }
+
+ done:
+  teardown_capture_of_logs();
+  if (conn) {
+    if (!conn->base_.marked_for_close)
+      connection_mark_for_close(TO_CONN(conn));
+    close_closeable_connections();
+  }
+  tor_free(resource);
+  tor_free(response);
+  authority_cert_free(cert);
+  authcert_free_all();
+  clear_dir_servers();
+  UNMOCK(router_have_minimum_dir_info);
+  dir_test_cleanup_connections(dispatcher);
+}
+
 static authority_cert_t *consensus_retry_cert;
 static authority_cert_t *
 consensus_retry_authority_cert(void)
@@ -7660,6 +7769,60 @@ test_dir_consensus_retry_scheduler(void *arg)
 }
 
 struct testcase_t dir_tests[] = {
+  { "bridge_certificate_http_error",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"cached_expired_http_error" },
+  { "bridge_certificate_http_error_pairs",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"cached_expired_http_error_pairs" },
+  { "bridge_certificate_cached_expired",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"cached_expired" },
+  { "bridge_certificate_cached_expired_pairs",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"cached_expired_pairs" },
+  { "bridge_certificate_cached_complete",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"cached_complete" },
+  { "bridge_certificate_cached_complete_pairs",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"cached_complete_pairs" },
+  { "bridge_certificate_cached_unrelated",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"cached_unrelated" },
+  { "bridge_certificate_cached_unrelated_pairs",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"cached_unrelated_pairs" },
+  { "bridge_certificate_empty",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"empty" },
+  { "bridge_certificate_unrelated",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"unrelated" },
+  { "bridge_certificate_partial",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"partial" },
+  { "bridge_certificate_expired",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"expired" },
+  { "bridge_certificate_complete",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"complete" },
+  { "bridge_certificate_empty_pairs",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"empty_pairs" },
+  { "bridge_certificate_unrelated_pairs",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"unrelated_pairs" },
+  { "bridge_certificate_partial_pairs",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"partial_pairs" },
+  { "bridge_certificate_expired_pairs",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"expired_pairs" },
+  { "bridge_certificate_complete_pairs",
+    test_dir_bridge_certificate_fulfillment,
+    TT_FORK, &passthrough_setup, (void *)"complete_pairs" },
   { "consensus_retry_scheduler", test_dir_consensus_retry_scheduler,
     TT_FORK, &guard_test_network, NULL },
   { "consensus_retry_scheduler_spare", test_dir_consensus_retry_scheduler,

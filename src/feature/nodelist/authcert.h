@@ -17,14 +17,13 @@ int trusted_dirs_reload_certs(void);
 
 /*
  * Pass one of these as source to trusted_dirs_load_certs_from_string()
- * to indicate whence string originates; this controls error handling
- * behavior such as marking downloads as failed.
+ * to indicate whence the string originates. Download failure accounting is
+ * owned by the directory response handler, not the certificate loader.
  */
 
 #define TRUSTED_DIRS_CERTS_SRC_SELF 0
 #define TRUSTED_DIRS_CERTS_SRC_FROM_STORE 1
-#define TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_DIGEST 2
-#define TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_SK_DIGEST 3
+#define TRUSTED_DIRS_CERTS_SRC_DOWNLOAD 2
 #define TRUSTED_DIRS_CERTS_SRC_FROM_VOTE 4
 
 int trusted_dirs_load_certs_from_string(const char *contents, int source,

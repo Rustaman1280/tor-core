@@ -35,6 +35,7 @@
 #include "feature/hs/hs_client.h"
 #include "feature/hs/hs_control.h"
 #include "feature/nodelist/authcert.h"
+#include "feature/nodelist/authority_cert_st.h"
 #include "feature/nodelist/describe.h"
 #include "feature/nodelist/dirlist.h"
 #include "feature/nodelist/microdesc.h"
@@ -75,7 +76,7 @@
 static int body_is_plausible(const char *body, size_t body_len, int purpose);
 static void connection_dir_download_routerdesc_failed(dir_connection_t *conn);
 static void connection_dir_bridge_routerdesc_failed(dir_connection_t *conn);
-static void connection_dir_download_cert_failed(
+static int connection_dir_complete_cert_download(
                                dir_connection_t *conn, int status_code);
 static void connection_dir_retry_bridges(smartlist_t *descs);
 static void dir_routerdesc_download_failed(smartlist_t *failed,
@@ -782,7 +783,7 @@ connection_dir_client_request_failed(dir_connection_t *conn)
     log_info(LD_DIR, "Giving up on certificate fetch from directory server "
              "at %s; retrying",
              connection_describe_peer(TO_CONN(conn)));
-    connection_dir_download_cert_failed(conn, 0);
+    connection_dir_complete_cert_download(conn, 0);
   } else if (conn->base_.purpose == DIR_PURPOSE_FETCH_DETACHED_SIGNATURES) {
     log_info(LD_DIR, "Giving up downloading detached signatures from %s",
              connection_describe_peer(TO_CONN(conn)));
@@ -865,50 +866,72 @@ connection_dir_bridge_routerdesc_failed(dir_connection_t *conn)
   smartlist_free(which);
 }
 
-/** Called when an attempt to fetch a certificate fails. */
-static void
-connection_dir_download_cert_failed(dir_connection_t *conn, int status)
+/** Inspect requested certificates without changing their retry schedules.
+ * Return owned fp_pair_t entries for missing or expired certificates (or all
+ * requested certificates for an HTTP error). For fp/ requests, only the
+ * identity field is used. */
+static smartlist_t *
+connection_dir_get_unfulfilled_certs(const dir_connection_t *conn, int status,
+                                    time_t now, bool by_pair)
 {
-  const char *fp_pfx = "fp/";
-  const char *fpsk_pfx = "fp-sk/";
-  smartlist_t *failed;
-  tor_assert(conn->base_.purpose == DIR_PURPOSE_FETCH_CERTIFICATE);
-
+  smartlist_t *requested = smartlist_new();
   if (!conn->requested_resource)
-    return;
-  failed = smartlist_new();
-  /*
-   * We have two cases download by fingerprint (resource starts
-   * with "fp/") or download by fingerprint/signing key pair
-   * (resource starts with "fp-sk/").
-   */
-  if (!strcmpstart(conn->requested_resource, fp_pfx)) {
-    /* Download by fingerprint case */
-    dir_split_resource_into_fingerprints(conn->requested_resource +
-                                         strlen(fp_pfx),
-                                         failed, NULL, DSR_HEX);
-    SMARTLIST_FOREACH_BEGIN(failed, char *, cp) {
-      /* Null signing key digest indicates download by fp only */
-      authority_cert_dl_failed(cp, NULL, status);
-      tor_free(cp);
-    } SMARTLIST_FOREACH_END(cp);
-  } else if (!strcmpstart(conn->requested_resource, fpsk_pfx)) {
-    /* Download by (fp,sk) pairs */
+    return requested;
+
+  if (by_pair) {
     dir_split_resource_into_fingerprint_pairs(conn->requested_resource +
-                                              strlen(fpsk_pfx), failed);
-    SMARTLIST_FOREACH_BEGIN(failed, fp_pair_t *, cp) {
-      authority_cert_dl_failed(cp->first, cp->second, status);
-      tor_free(cp);
-    } SMARTLIST_FOREACH_END(cp);
+                                              strlen("fp-sk/"), requested);
+  } else if (!strcmpstart(conn->requested_resource, "fp/")) {
+    smartlist_t *ids = smartlist_new();
+    dir_split_resource_into_fingerprints(conn->requested_resource +
+                                         strlen("fp/"), ids, NULL, DSR_HEX);
+    SMARTLIST_FOREACH_BEGIN(ids, char *, id) {
+      fp_pair_t *pair = tor_malloc_zero(sizeof(*pair));
+      memcpy(pair->first, id, DIGEST_LEN);
+      smartlist_add(requested, pair);
+      tor_free(id);
+    } SMARTLIST_FOREACH_END(id);
+    smartlist_free(ids);
   } else {
-    log_warn(LD_DIR,
-             "Don't know what to do with failure for cert fetch %s",
+    log_warn(LD_DIR, "Don't know what to do with failure for cert fetch %s",
              conn->requested_resource);
   }
 
-  smartlist_free(failed);
+  if (status == 200) {
+    SMARTLIST_FOREACH_BEGIN(requested, fp_pair_t *, pair) {
+      const authority_cert_t *cert = by_pair ?
+        authority_cert_get_by_digests(pair->first, pair->second) :
+        authority_cert_get_newest_by_id(pair->first);
+      if (cert && cert->expires > now) {
+        SMARTLIST_DEL_CURRENT(requested, pair);
+        tor_free(pair);
+      }
+    } SMARTLIST_FOREACH_END(pair);
+  }
+  return requested;
+}
 
-  update_certificate_downloads(time(NULL));
+/** Account once for each unfulfilled certificate request, after parsing has
+ * finished. Return the number of unfulfilled requests. */
+static int
+connection_dir_complete_cert_download(dir_connection_t *conn, int status)
+{
+  const time_t now = approx_time();
+  const bool by_pair = conn->requested_resource &&
+    !strcmpstart(conn->requested_resource, "fp-sk/");
+  tor_assert(conn->base_.purpose == DIR_PURPOSE_FETCH_CERTIFICATE);
+  smartlist_t *failed =
+    connection_dir_get_unfulfilled_certs(conn, status, now, by_pair);
+  const int n_failed = smartlist_len(failed);
+  SMARTLIST_FOREACH_BEGIN(failed, fp_pair_t *, pair) {
+    authority_cert_dl_failed(pair->first, by_pair ? pair->second : NULL,
+                             status);
+    tor_free(pair);
+  } SMARTLIST_FOREACH_END(pair);
+  smartlist_free(failed);
+  if (n_failed)
+    update_certificate_downloads(now);
+  return n_failed;
 }
 
 /** Evaluate the situation and decide if we should use an encrypted
@@ -2398,43 +2421,38 @@ handle_response_fetch_certificate(dir_connection_t *conn,
              status_code, escaped(reason),
              connection_describe_peer(TO_CONN(conn)),
              conn->requested_resource);
-    connection_dir_download_cert_failed(conn, status_code);
-    return -1;
+    connection_dir_complete_cert_download(conn, status_code);
+    /* This HTTP failure is fully accounted for. Finish the connection so
+     * close-time transport failure handling does not advance backoff again. */
+    return 0;
   }
   log_info(LD_DIR,"Received authority certificates (body size %d) from "
            "server %s",
            (int)body_len, connection_describe_peer(TO_CONN(conn)));
 
-  /*
-   * Tell trusted_dirs_load_certs_from_string() whether it was by fp
-   * or fp-sk pair.
-   */
-  int src_code = -1;
-  if (!strcmpstart(conn->requested_resource, "fp/")) {
-    src_code = TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_DIGEST;
-  } else if (!strcmpstart(conn->requested_resource, "fp-sk/")) {
-    src_code = TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_SK_DIGEST;
-  }
-
-  if (src_code != -1) {
-    if (trusted_dirs_load_certs_from_string(body, src_code, 1,
-                                            conn->identity_digest)<0) {
-      log_warn(LD_DIR, "Unable to parse fetched certificates");
-      /* if we fetched more than one and only some failed, the successful
-       * ones got flushed to disk so it's safe to call this on them */
-      connection_dir_download_cert_failed(conn, status_code);
-    } else {
-      time_t now = approx_time();
-      directory_info_has_arrived(now, 0, 0);
-      log_info(LD_DIR, "Successfully loaded certificates from fetch.");
-    }
-  } else {
+  bool incomplete = false;
+  if (strcmpstart(conn->requested_resource, "fp/") &&
+      strcmpstart(conn->requested_resource, "fp-sk/")) {
     log_warn(LD_DIR,
              "Couldn't figure out what to do with fetched certificates for "
-             "unknown resource %s",
-             conn->requested_resource);
-    connection_dir_download_cert_failed(conn, status_code);
+             "unknown resource %s", conn->requested_resource);
+    incomplete = true;
+  } else if (trusted_dirs_load_certs_from_string(body,
+                                  TRUSTED_DIRS_CERTS_SRC_DOWNLOAD, 1,
+                                                conn->identity_digest) < 0) {
+    log_warn(LD_DIR, "Unable to parse fetched certificates");
+    incomplete = true;
   }
+
+  /* Parsing an empty, unrelated, or partial certificate set is not enough:
+   * check that each requested certificate is now available and unexpired. */
+  if (connection_dir_complete_cert_download(conn, status_code))
+    incomplete = true;
+  if (!incomplete) {
+    directory_info_has_arrived(approx_time(), 0, 0);
+    log_info(LD_DIR, "Successfully loaded certificates from fetch.");
+  }
+
   return 0;
 }
 

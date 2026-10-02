@@ -2134,6 +2134,16 @@ entry_guards_note_internet_connectivity(guard_selection_t *gs)
   gs->last_time_on_internet = approx_time();
 }
 
+/** Bridges need their descriptor even for directory circuits, since it
+ * supplies the address and keys. Direct descriptor fetches use explicit
+ * state. */
+static bool
+entry_guard_usage_needs_descriptor(const guard_selection_t *gs,
+                                   guard_usage_t usage)
+{
+  return usage == GUARD_USAGE_TRAFFIC || gs->type == GS_TYPE_BRIDGE;
+}
+
 /**
  * Pick a primary guard for use with a circuit, if available. Update the
  * <b>last_tried_to_connect</b> time and the <b>is_pending</b> fields of the
@@ -2146,7 +2156,7 @@ select_primary_guard_for_circuit(guard_selection_t *gs,
                                  const entry_guard_restriction_t *rst,
                                  unsigned *state_out)
 {
-  const int need_descriptor = (usage == GUARD_USAGE_TRAFFIC);
+  const bool need_descriptor = entry_guard_usage_needs_descriptor(gs, usage);
   entry_guard_t *chosen_guard = NULL;
 
   int num_entry_guards_to_consider = get_n_primary_guards_to_use(usage);
@@ -2240,7 +2250,7 @@ select_confirmed_guard_for_circuit(guard_selection_t *gs,
                                   const entry_guard_restriction_t *rst,
                                   unsigned *state_out)
 {
-  const int need_descriptor = (usage == GUARD_USAGE_TRAFFIC);
+  const bool need_descriptor = entry_guard_usage_needs_descriptor(gs, usage);
 
   SMARTLIST_FOREACH_BEGIN(gs->confirmed_entry_guards, entry_guard_t *, guard) {
     if (guard->is_primary)
@@ -2277,7 +2287,7 @@ select_filtered_guard_for_circuit(guard_selection_t *gs,
                                   const entry_guard_restriction_t *rst,
                                   unsigned *state_out)
 {
-  const int need_descriptor = (usage == GUARD_USAGE_TRAFFIC);
+  const bool need_descriptor = entry_guard_usage_needs_descriptor(gs, usage);
   entry_guard_t *chosen_guard = NULL;
   unsigned flags = 0;
   if (need_descriptor)
@@ -2723,19 +2733,30 @@ entry_guard_connection_failed(struct entry_guard_handle_t *handle)
   entry_guards_note_guard_failure(guard->in_selection, guard);
 }
 
-/**
- * Return true iff every primary guard in <b>gs</b> is believed to
- * be unreachable.
- */
+/** A configured bridge without a descriptor may stop blocking other bridges
+ * after its initial fetch has ended or exhausted its grace period. */
+static bool
+entry_guard_bridge_descriptor_wait_is_over(const entry_guard_t *guard)
+{
+  if (guard->in_selection->type != GS_TYPE_BRIDGE ||
+      guard_has_descriptor(guard))
+    return false;
+  const bridge_info_t *bridge = get_bridge_info_for_guard(guard);
+  return bridge && bridge_descriptor_wait_is_over(bridge);
+}
+
+/** Return true iff no primary can currently block a waiting circuit: each
+ * is unreachable or is a bridge whose initial descriptor wait has ended. */
 STATIC int
-entry_guards_all_primary_guards_are_down(guard_selection_t *gs)
+entry_guards_primary_guards_do_not_block(guard_selection_t *gs)
 {
   tor_assert(gs);
   if (!gs->primary_guards_up_to_date)
     entry_guards_update_primary(gs);
   SMARTLIST_FOREACH_BEGIN(gs->primary_entry_guards, entry_guard_t *, guard) {
     entry_guard_consider_retry(guard);
-    if (guard->is_reachable != GUARD_REACHABLE_NO)
+    if (guard->is_reachable != GUARD_REACHABLE_NO &&
+        !entry_guard_bridge_descriptor_wait_is_over(guard))
       return 0;
   } SMARTLIST_FOREACH_END(guard);
   return 1;
@@ -2794,11 +2815,11 @@ entry_guards_upgrade_waiting_circuits(guard_selection_t *gs,
   tor_assert(all_circuits_in);
   tor_assert(newly_complete_out);
 
-  if (! entry_guards_all_primary_guards_are_down(gs)) {
-    /* We only upgrade a waiting circuit if the primary guards are all
-     * down. */
+  if (! entry_guards_primary_guards_do_not_block(gs)) {
+    /* Primaries must be down or unable to supply a bridge descriptor after
+     * their initial fetch grace period. */
     log_debug(LD_GUARD, "Considered upgrading guard-stalled circuits, "
-              "but not all primary guards were definitely down.");
+              "but a primary guard still blocks progress.");
     return 0;
   }
 
@@ -2815,6 +2836,10 @@ entry_guards_upgrade_waiting_circuits(guard_selection_t *gs,
       continue;
     entry_guard_t *guard = entry_guard_handle_get(state->guard);
     if (!guard || guard->in_selection != gs)
+      continue;
+    /* A COMPLETE one-hop descriptor circuit must not restore the blocker
+     * that the primary/readiness checks have already waived. */
+    if (entry_guard_bridge_descriptor_wait_is_over(guard))
       continue;
     if (TO_CIRCUIT(circ)->marked_for_close) {
       /* Don't consider any marked for close circuits. */
@@ -2879,7 +2904,7 @@ entry_guards_upgrade_waiting_circuits(guard_selection_t *gs,
   }
 
   /* " * If any circuit C1 is <waiting_for_better_guard>, AND:
-          * All primary guards have reachable status of <no>.
+          * No primary guard can currently block progress.
           * There is no circuit C2 that "blocks" C1.
          Then, upgrade C1 to <complete>.""
   */
@@ -4322,6 +4347,8 @@ guard_selection_get_err_str_if_dir_info_missing(guard_selection_t *gs,
   SMARTLIST_FOREACH_BEGIN(gs->primary_entry_guards, entry_guard_t *, guard) {
     entry_guard_consider_retry(guard);
     if (guard->is_reachable == GUARD_REACHABLE_NO)
+      continue;
+    if (entry_guard_bridge_descriptor_wait_is_over(guard))
       continue;
     n_considered++;
     if (!guard_has_descriptor(guard))

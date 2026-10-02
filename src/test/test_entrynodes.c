@@ -2162,7 +2162,7 @@ test_entry_guard_select_for_circuit_highlevel_primary_retry(void *arg)
   g = entry_guard_handle_get(guard->guard);
   tt_int_op(g->is_primary, OP_EQ, 0);
 
-  tt_assert(entry_guards_all_primary_guards_are_down(gs));
+  tt_assert(entry_guards_primary_guards_do_not_block(gs));
 
   /* And an hour has passed ... */
   update_approx_time(start + 3600);
@@ -2189,7 +2189,7 @@ test_entry_guard_select_for_circuit_highlevel_primary_retry(void *arg)
   tt_assert(u == GUARD_USABLE_NOW);
   tt_int_op(guard2->state, OP_EQ, GUARD_CIRC_STATE_COMPLETE);
 
-  tt_assert(! entry_guards_all_primary_guards_are_down(gs));
+  tt_assert(! entry_guards_primary_guards_do_not_block(gs));
 
  done:
   guard_selection_free(gs);
@@ -2294,7 +2294,7 @@ test_entry_guard_select_and_cancel(void *arg)
     node = NULL;
   }
 
-  tt_assert(entry_guards_all_primary_guards_are_down(gs));
+  tt_assert(entry_guards_primary_guards_do_not_block(gs));
 
   /* Now get another guard we could try... */
   r = entry_guard_pick_for_circuit(gs, GUARD_USAGE_TRAFFIC, NULL,
@@ -2501,7 +2501,7 @@ test_entry_guard_upgrade_blocked_by_live_primary_guards(void *arg)
                                             result);
   tt_int_op(r, OP_EQ, 0);
   tt_int_op(smartlist_len(result), OP_EQ, 0);
-  expect_log_msg_containing("not all primary guards were definitely down.");
+  expect_log_msg_containing("a primary guard still blocks progress.");
 
  done:
   teardown_capture_of_logs();
@@ -4699,6 +4699,290 @@ test_entry_guard_bridge_document_failover(void *arg)
   dir_test_cleanup_connections(dispatcher);
 }
 
+/* A live OR link without a descriptor must not indefinitely block either
+ * readiness or a completed circuit through a configured nonprimary bridge. */
+static void
+test_entry_guard_bridge_descriptor_wait(void *arg)
+{
+  const struct testcase_t *testcase = arg;
+  const char *mode = testcase->setup_data;
+  const bool overdue = mode && strstr(mode, "overdue");
+  const bool good_primary = mode && strstr(mode, "primary");
+  void *dispatcher = dir_test_setup_connections();
+  or_options_t *options = get_options_mutable();
+  options->UseBridges = 1;
+  options->NumPrimaryGuards = good_primary ? 2 : 1;
+  options->NumEntryGuards = 1;
+  options->PathBiasDropGuards = 0;
+  options->TestingDirConnectionMaxStall = 30;
+  const time_t start = time(NULL);
+  routerinfo_t ri[2];
+  memset(ri, 0, sizeof(ri));
+  char *missing = NULL;
+  origin_circuit_t *old = NULL, *working = NULL;
+  smartlist_t *circuits = smartlist_new(), *upgraded = smartlist_new();
+  circuit_guard_state_t *state = NULL;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  bridge_descriptor_dir = NULL;
+  bridge_descriptor_launches = 0;
+  MOCK(directory_initiate_request_impl, bridge_descriptor_request);
+  MOCK(node_get_mutable_by_id, guard_test_mutable_node);
+  mark_bridge_list();
+  for (int i = 0; i < 2; ++i) {
+    node_t *node = smartlist_get(guard_test_nodes, i);
+    tor_addr_from_ipv4h(&node->rs->ipv4_addr, 0x04020202 + i);
+    ri[i].purpose = ROUTER_PURPOSE_BRIDGE;
+    tor_addr_copy(&ri[i].ipv4_addr, &node->rs->ipv4_addr);
+    ri[i].ipv4_orport = node->rs->ipv4_orport;
+    memcpy(ri[i].cache_info.identity_digest, node->identity, DIGEST_LEN);
+    node->ri = &ri[i];
+    char line[128];
+    tor_snprintf(line, sizeof(line), "4.2.2.%d:1234 %s", i + 2,
+                 hex_str(node->identity, DIGEST_LEN));
+    bridge_add_from_config(parse_bridge_line(line));
+    get_bridge_dl_status_by_id(node->identity)->next_attempt_at =
+      start + 10800;
+  }
+  guard_selection_t *gs = get_guard_selection_info();
+  entry_guards_update_primary(gs);
+  entry_guard_t *primary = smartlist_get(gs->primary_entry_guards, 0);
+  node_t *primary_node = (node_t *)node_get_by_id(primary->identity);
+  routerinfo_t *saved_ri = primary_node->ri;
+  state = circuit_guard_state_new(primary,
+                                  GUARD_CIRC_STATE_USABLE_ON_COMPLETION, NULL);
+  tt_int_op(entry_guard_succeeded(&state), OP_EQ, GUARD_USABLE_NOW);
+  old = origin_circuit_new();
+  old->base_.purpose = CIRCUIT_PURPOSE_C_GENERAL;
+  old->guard_state = state;
+  state = NULL;
+  smartlist_add(circuits, old);
+  primary_node->ri = NULL;
+  missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 1, 2);
+  tt_assert(missing); /* No committed attempt yet. */
+  tor_free(missing);
+  const node_t *selected = NULL;
+  tt_int_op(entry_guard_pick_for_circuit(gs, GUARD_USAGE_TRAFFIC, NULL,
+                                        &selected, &state), OP_EQ, 0);
+  tt_ptr_op(selected, OP_NE, primary_node);
+  tt_int_op(entry_guard_succeeded(&state), OP_EQ,
+            good_primary ? GUARD_USABLE_NOW : GUARD_MAYBE_USABLE_LATER);
+  working = origin_circuit_new();
+  working->base_.purpose = CIRCUIT_PURPOSE_C_GENERAL;
+  working->guard_state = state;
+  state = NULL;
+  smartlist_add(circuits, working);
+  tt_int_op(entry_guards_upgrade_waiting_circuits(gs, circuits, upgraded),
+            OP_EQ, 0);
+  download_status_t *dl = get_bridge_dl_status_by_id(primary->identity);
+  dl->next_attempt_at = start;
+  fetch_bridge_descriptors(options, start);
+  tt_assert(bridge_descriptor_dir);
+  tt_int_op(bridge_descriptor_launches, OP_EQ, 1);
+  /* Model document backoff without relying on its randomized delay. */
+  dl->next_attempt_at = start + 1000;
+  fetch_bridge_descriptors(options, start + 1);
+  missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 1, 2);
+  tt_assert(missing); /* Initial fetch is still pending. */
+  tor_free(missing);
+  if (overdue) {
+    monotime_coarse_set_mock_time_nsec(UINT64_C(31000000000));
+  } else {
+    buf_add(bridge_descriptor_dir->base_.inbuf, "bad HTTP\r\n\r\n", 12);
+    setup_full_capture_of_logs(LOG_WARN);
+    tt_int_op(connection_dir_reached_eof(bridge_descriptor_dir), OP_EQ, -1);
+    teardown_capture_of_logs();
+    close_closeable_connections();
+    bridge_descriptor_dir = NULL;
+  }
+  fetch_bridge_descriptors(options, start + 31);
+  tt_i64_op(dl->next_attempt_at, OP_EQ, start + 1000);
+  tt_int_op(bridge_descriptor_launches, OP_EQ, 1);
+  tt_int_op(primary->is_reachable, OP_EQ, GUARD_REACHABLE_YES);
+  tt_i64_op(primary->failing_since, OP_EQ, 0);
+  missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 1, 2);
+  tt_ptr_op(missing, OP_EQ, NULL);
+  tt_int_op(entry_guards_upgrade_waiting_circuits(gs, circuits, upgraded),
+            OP_EQ, good_primary ? 0 : 1); /* Old COMPLETE blocker included. */
+  tt_int_op(working->guard_state->state, OP_EQ, GUARD_CIRC_STATE_COMPLETE);
+  if (bridge_descriptor_dir) {
+    connection_mark_for_close(TO_CONN(bridge_descriptor_dir));
+    close_closeable_connections();
+    bridge_descriptor_dir = NULL;
+  }
+  /* Retry still runs, and does not reinstate the bootstrap blocker. */
+  fetch_bridge_descriptors(options, start + 1000);
+  tt_int_op(bridge_descriptor_launches, OP_EQ, 2);
+  missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 1, 2);
+  tt_ptr_op(missing, OP_EQ, NULL);
+  /* Every directory document must use the working bridge, even with only
+   * one preferred directory guard. Drive the real request selection path. */
+  connection_mark_for_close(TO_CONN(bridge_descriptor_dir));
+  close_closeable_connections();
+  bridge_descriptor_dir = NULL;
+  options->NumDirectoryGuards = 1;
+  const uint8_t purposes[] = { DIR_PURPOSE_FETCH_CERTIFICATE,
+                              DIR_PURPOSE_FETCH_MICRODESC,
+                              DIR_PURPOSE_FETCH_SERVERDESC };
+  for (unsigned i = 0; i < ARRAY_LENGTH(purposes); ++i) {
+    directory_get_from_dirserver(purposes[i], ROUTER_PURPOSE_GENERAL,
+                                  "test", 0, DL_WANT_ANY_DIRSERVER);
+    tt_assert(bridge_descriptor_dir);
+    tt_mem_op(bridge_descriptor_dir->identity_digest, OP_NE,
+              primary->identity, DIGEST_LEN);
+    tt_int_op(bridge_descriptor_dir->base_.purpose, OP_EQ, purposes[i]);
+    connection_mark_for_close(TO_CONN(bridge_descriptor_dir));
+    close_closeable_connections();
+    bridge_descriptor_dir = NULL;
+  }
+  /* Learning the descriptor restores normal primary preference. */
+  primary_node->ri = saved_ri;
+  learned_bridge_descriptor(saved_ri, 0, 0);
+  tt_int_op(entry_guard_pick_for_circuit(gs, GUARD_USAGE_TRAFFIC, NULL,
+                                        &selected, &state), OP_EQ, 0);
+  tt_ptr_op(selected, OP_EQ, primary_node);
+  /* Later descriptor loss must not restore the blocker while the download
+   * schedule is still backed off after the successful fetch. */
+  primary_node->ri = NULL;
+  dl->next_attempt_at = start + 10800;
+  fetch_bridge_descriptors(options, start + 1001);
+  missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 1, 2);
+  tt_ptr_op(missing, OP_EQ, NULL);
+  tt_i64_op(dl->next_attempt_at, OP_EQ, start + 10800);
+
+ done:
+  teardown_capture_of_logs();
+  if (bridge_descriptor_dir) {
+    if (!bridge_descriptor_dir->base_.marked_for_close)
+      connection_mark_for_close(TO_CONN(bridge_descriptor_dir));
+    close_closeable_connections();
+    bridge_descriptor_dir = NULL;
+  }
+  if (state)
+    entry_guard_cancel(&state);
+  if (old)
+    circuit_free_(TO_CIRCUIT(old));
+  if (working)
+    circuit_free_(TO_CIRCUIT(working));
+  smartlist_free(circuits);
+  smartlist_free(upgraded);
+  tor_free(missing);
+  for (int i = 0; i < 2; ++i) {
+    node_t *node = smartlist_get(guard_test_nodes, i);
+    node->ri = NULL;
+  }
+  UNMOCK(directory_initiate_request_impl);
+  UNMOCK(node_get_mutable_by_id);
+  entry_guards_free_all();
+  bridges_free_all();
+  monotime_disable_test_mocking();
+  dir_test_cleanup_connections(dispatcher);
+}
+
+/* A local inability to launch, including an authority fetch without a usable
+ * anonymous route, must stop blocking a usable configured bridge. */
+static void
+test_entry_guard_bridge_descriptor_unstarted(void *arg)
+{
+  const struct testcase_t *testcase = arg;
+  const bool authority = testcase->setup_data != NULL;
+  void *dispatcher = dir_test_setup_connections();
+  or_options_t *options = get_options_mutable();
+  options->UseBridges = 1;
+  options->NumPrimaryGuards = 1;
+  options->NumDirectoryGuards = 1;
+  options->TestingDirConnectionMaxStall = 30;
+  options->UpdateBridgesFromAuthority = authority;
+  const time_t start = time(NULL);
+  routerinfo_t ri;
+  memset(&ri, 0, sizeof(ri));
+  char *missing = NULL;
+  circuit_guard_state_t *state = NULL;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  bridge_descriptor_dir = NULL;
+  bridge_descriptor_launches = 0;
+  MOCK(directory_initiate_request_impl, bridge_descriptor_request);
+  MOCK(node_get_mutable_by_id, guard_test_mutable_node);
+  clear_dir_servers();
+  if (authority) {
+    dir_server_add(trusted_dir_server_new("bridgeauth", "192.0.2.3",
+        80, 9001, NULL, "test authority id!!!", NULL, BRIDGE_DIRINFO, 1));
+  }
+  mark_bridge_list();
+  guard_selection_t *gs = get_guard_selection_info();
+  for (int i = 0; i < 2; ++i) {
+    node_t *node = smartlist_get(guard_test_nodes, i);
+    char line[160];
+    tor_snprintf(line, sizeof(line), "%s4.2.2.%d:1234 %s",
+                 !authority && i == 0 ? "missingtransport " : "", i + 2,
+                 hex_str(node->identity, DIGEST_LEN));
+    bridge_add_from_config(parse_bridge_line(line));
+    if (i == 1) {
+      ri.purpose = ROUTER_PURPOSE_BRIDGE;
+      tor_addr_from_ipv4h(&ri.ipv4_addr, 0x04020203);
+      ri.ipv4_orport = 1234;
+      memcpy(ri.cache_info.identity_digest, node->identity, DIGEST_LEN);
+      node->ri = &ri;
+    }
+    get_bridge_dl_status_by_id(node->identity)->next_attempt_at =
+      i == 0 ? start : start + 10800;
+    /* Establish the descriptorless primary before adding the working spare. */
+    entry_guards_update_primary(gs);
+  }
+  entry_guard_t *primary = smartlist_get(gs->primary_entry_guards, 0);
+  tt_mem_op(primary->identity, OP_EQ,
+            ((node_t *)smartlist_get(guard_test_nodes, 0))->identity,
+            DIGEST_LEN);
+  missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 1, 2);
+  tt_assert(missing);
+  tor_free(missing);
+  setup_full_capture_of_logs(LOG_WARN);
+  fetch_bridge_descriptors(options, start);
+  teardown_capture_of_logs();
+  tt_int_op(bridge_descriptor_launches, OP_EQ, 0);
+  download_status_t *dl = get_bridge_dl_status_by_id(primary->identity);
+  if (authority) {
+    /* Backoff must not prevent expiry. The absence of a direct connection
+     * must not prematurely expire the authority-fetch grace either. */
+    dl->next_attempt_at = start + 1000;
+    fetch_bridge_descriptors(options, start + 1);
+    missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 1, 2);
+    tt_assert(missing);
+    tor_free(missing);
+    monotime_coarse_set_mock_time_nsec(UINT64_C(31000000000));
+    fetch_bridge_descriptors(options, start + 30);
+    tt_i64_op(dl->next_attempt_at, OP_EQ, start + 1000);
+  }
+  missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 1, 2);
+  tt_ptr_op(missing, OP_EQ, NULL);
+  tt_int_op(primary->is_reachable, OP_EQ, GUARD_REACHABLE_MAYBE);
+  tt_i64_op(primary->failing_since, OP_EQ, 0);
+  const node_t *selected = guards_choose_dirguard(
+                                      DIR_PURPOSE_FETCH_CERTIFICATE, &state);
+  tt_ptr_op(selected, OP_EQ, smartlist_get(guard_test_nodes, 1));
+
+ done:
+  teardown_capture_of_logs();
+  options->DisableNetwork = 1;
+  if (bridge_descriptor_dir) {
+    connection_mark_for_close(TO_CONN(bridge_descriptor_dir));
+    close_closeable_connections();
+    bridge_descriptor_dir = NULL;
+  }
+  if (state)
+    entry_guard_cancel(&state);
+  tor_free(missing);
+  ((node_t *)smartlist_get(guard_test_nodes, 1))->ri = NULL;
+  UNMOCK(directory_initiate_request_impl);
+  UNMOCK(node_get_mutable_by_id);
+  clear_dir_servers();
+  entry_guards_free_all();
+  bridges_free_all();
+  monotime_disable_test_mocking();
+  dir_test_cleanup_connections(dispatcher);
+}
+
 static smartlist_t *consensus_bootstrap_guards;
 static int consensus_bootstrap_mirrors;
 
@@ -5901,6 +6185,11 @@ static const struct testcase_setup_t upgrade_circuits = {
 
 struct testcase_t entrynodes_tests[] = {
   EN_TEST_BASE(consensus_unused_primary, TT_FORK, &guard_test_network, NULL),
+  EN_TEST_BASE(bridge_descriptor_unstarted, TT_FORK,
+               &guard_test_network, NULL),
+  { "bridge_descriptor_authority_wait",
+    test_entry_guard_bridge_descriptor_unstarted,
+    TT_FORK, &guard_test_network, (void *)"authority" },
   EN_TEST_BASE(bridge_document_failover, TT_FORK, &guard_test_network, NULL),
   { "bridge_document_invalid_certificate",
     test_entry_guard_bridge_document_failover,
@@ -5914,6 +6203,11 @@ struct testcase_t entrynodes_tests[] = {
   { "bridge_document_invalid_extrainfo",
     test_entry_guard_bridge_document_failover,
     TT_FORK, &guard_test_network, (void *)"3" },
+  EN_TEST_BASE(bridge_descriptor_wait, TT_FORK, &guard_test_network, NULL),
+  { "bridge_descriptor_wait_overdue", test_entry_guard_bridge_descriptor_wait,
+    TT_FORK, &guard_test_network, (void *)"overdue" },
+  { "bridge_descriptor_wait_primary", test_entry_guard_bridge_descriptor_wait,
+    TT_FORK, &guard_test_network, (void *)"primary" },
   { "bridge_hinted_certificate", test_entry_guard_bridge_document_failover,
     TT_FORK, &guard_test_network, (void *)"hinted" },
   { "bridge_hinted_invalid_certificate",

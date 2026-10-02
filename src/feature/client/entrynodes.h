@@ -583,7 +583,7 @@ STATIC entry_guard_t *entry_guard_parse_from_state(const char *s);
   FREE_AND_NULL(entry_guard_t, entry_guard_free_, (e))
 STATIC void entry_guard_free_(entry_guard_t *e);
 STATIC void entry_guards_update_filtered_sets(guard_selection_t *gs);
-STATIC int entry_guards_all_primary_guards_are_down(guard_selection_t *gs);
+STATIC int entry_guards_primary_guards_do_not_block(guard_selection_t *gs);
 /**
  * @name Flags for first_reachable_filtered_entry_guard()
  */

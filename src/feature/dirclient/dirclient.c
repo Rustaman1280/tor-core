@@ -364,13 +364,28 @@ directory_pick_generic_dirserver(dirinfo_type_t type, int pds_flags,
   return rs;
 }
 
-/** Whether local guard eligibility requires deferring the request. */
+/** Explain why a consensus request must wait without bypassing its guards.
+ * UNAVAILABLE is different: ordinary clients may use bootstrap directories. */
 static bool
 directory_consensus_guard_deferred(
                               const consensus_guard_selection_t *selection)
 {
-  return selection->status == CONSENSUS_GUARD_COOLDOWN ||
-         selection->status == CONSENSUS_GUARD_PENDING;
+  if (selection->status == CONSENSUS_GUARD_COOLDOWN) {
+    static ratelim_t cooldown_limit = RATELIM_INIT(60);
+    log_fn_ratelim(&cooldown_limit, LOG_NOTICE, LD_DIR,
+                  "Deferring consensus directory request: eligible guards "
+                  "are cooling down; earliest cooldown expires in %"PRIu64
+                  " seconds.", (selection->retry_after_msec + 999) / 1000);
+    return true;
+  }
+  if (selection->status == CONSENSUS_GUARD_PENDING) {
+    static ratelim_t pending_limit = RATELIM_INIT(60);
+    log_fn_ratelim(&pending_limit, LOG_NOTICE, LD_DIR,
+                  "Deferring consensus directory request: the eligible "
+                  "guard already has a pending attempt.");
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -540,8 +555,12 @@ directory_get_from_dirserver,(
         if (guard_state) {
           entry_guard_cancel(&guard_state);
         }
-        log_notice(LD_DIR, "Ignoring directory request, since no bridge "
-                           "nodes are available yet.");
+        if (!directory_consensus_guard_deferred(&selection)) {
+          static ratelim_t unavailable_limit = RATELIM_INIT(60);
+          log_fn_ratelim(&unavailable_limit, LOG_NOTICE, LD_DIR,
+                        "Deferring directory request: no eligible bridge "
+                        "with a descriptor was selected.");
+        }
       }
 
       return DIR_REQUEST_DEFERRED;
@@ -744,6 +763,29 @@ directory_choose_address_routerstatus(const routerstatus_t *status,
   return 0;
 }
 
+/** Explain bridge document failover without treating it as an OR failure.
+ * Call before response handling releases the request's guard state. */
+static void
+log_bridge_directory_failure(dir_connection_t *conn)
+{
+  if (get_options()->UseBridges &&
+      (conn->guard_state || conn->bridge_dir_request) &&
+      conn->router_purpose != ROUTER_PURPOSE_BRIDGE &&
+      (conn->base_.purpose == DIR_PURPOSE_FETCH_CERTIFICATE ||
+       conn->base_.purpose == DIR_PURPOSE_FETCH_MICRODESC ||
+       conn->base_.purpose == DIR_PURPOSE_FETCH_SERVERDESC ||
+       conn->base_.purpose == DIR_PURPOSE_FETCH_EXTRAINFO)) {
+    static ratelim_t failure_limit = RATELIM_INIT(60);
+    log_fn_ratelim(&failure_limit, LOG_NOTICE, LD_DIR,
+                  "Bridge directory request to %s for %s did not complete "
+                  "successfully. Subsequent attempts will give other eligible "
+                  "configured bridges "
+                  "a turn, without marking this bridge down for traffic.",
+                  safe_str_client(connection_describe_peer(TO_CONN(conn))),
+                  dir_conn_purpose_to_string(conn->base_.purpose));
+  }
+}
+
 /** Called when we are unable to complete the client's request to a directory
  * server due to a network error: Mark the router as down and try again if
  * possible.
@@ -751,6 +793,7 @@ directory_choose_address_routerstatus(const routerstatus_t *status,
 void
 connection_dir_client_request_failed(dir_connection_t *conn)
 {
+  log_bridge_directory_failure(conn);
   if (!entry_list_is_constrained(get_options()))
     /* We must not set a directory to non-running for HS purposes else we end
      * up flagging nodes from the hashring has unusable. It doesn't have direct
@@ -1309,15 +1352,16 @@ void
 directory_initiate_request(directory_request_t *request)
 {
   tor_assert(request);
+  request->bridge_dir_request = false;
   if (request->indirection == DIRIND_ONEHOP &&
       request->router_purpose != ROUTER_PURPOSE_BRIDGE) {
     const char *identity = request->routerstatus ?
       request->routerstatus->identity_digest : request->digest;
     const node_t *node = get_options()->UseBridges ?
       node_get_by_id(identity) : NULL;
-    const bool bridge_dir_request = node && node_is_a_configured_bridge(node);
+    request->bridge_dir_request = node && node_is_a_configured_bridge(node);
     entry_guard_note_directory_attempt(request->guard_state,
-        bridge_dir_request ? identity : NULL, request->dir_purpose);
+        request->bridge_dir_request ? identity : NULL, request->dir_purpose);
   }
   directory_initiate_request_impl(request);
 }
@@ -1415,6 +1459,7 @@ directory_initiate_request_impl,(directory_request_t *request))
 
   conn->base_.purpose = dir_purpose;
   conn->router_purpose = router_purpose;
+  conn->bridge_dir_request = request->bridge_dir_request;
 
   /* give it an initial state */
   conn->base_.state = DIR_CONN_STATE_CONNECTING;
@@ -2275,6 +2320,10 @@ connection_dir_client_reached_eof(dir_connection_t *conn)
   }
 
  done:
+  /* Fatal responses are reported by failed-request cleanup. Handled HTTP
+   * errors finish normally, so report those here. */
+  if (rv == 0 && status_code != 200)
+    log_bridge_directory_failure(conn);
   tor_free(body);
   tor_free(headers);
   tor_free(reason);
@@ -2448,7 +2497,9 @@ handle_response_fetch_certificate(dir_connection_t *conn,
    * check that each requested certificate is now available and unexpired. */
   if (connection_dir_complete_cert_download(conn, status_code))
     incomplete = true;
-  if (!incomplete) {
+  if (incomplete) {
+    log_bridge_directory_failure(conn);
+  } else {
     directory_info_has_arrived(approx_time(), 0, 0);
     log_info(LD_DIR, "Successfully loaded certificates from fetch.");
   }
@@ -2618,6 +2669,7 @@ handle_response_fetch_desc(dir_connection_t *conn,
              was_ei ? "extra-info documents" : "router descriptors",
              connection_describe_peer(TO_CONN(conn)));
     if (smartlist_len(which)) {
+      log_bridge_directory_failure(conn);
       dir_routerdesc_download_failed(which, status_code,
                                      conn->router_purpose,
                                      was_ei, descriptor_digests);
@@ -2674,6 +2726,7 @@ handle_response_fetch_microdesc(dir_connection_t *conn,
                                   now, which);
     if (smartlist_len(which)) {
       /* Mark remaining ones as failed. */
+      log_bridge_directory_failure(conn);
       dir_microdesc_download_failed(which, status_code, conn->identity_digest);
     }
     if (mds && smartlist_len(mds)) {

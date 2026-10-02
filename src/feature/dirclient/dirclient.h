@@ -139,6 +139,8 @@ struct directory_request_t {
   /** Owned selection state, transferred to the connection at launch.
    * Freeing an unlaunched request cancels the selection. */
   struct circuit_guard_state_t *guard_state;
+  /** Launch-time provenance, including bridge requests without guard state. */
+  bool bridge_dir_request;
 };
 
 /** A structure to hold arguments passed into each directory response
@@ -164,7 +166,7 @@ STATIC const char *dir_conn_purpose_to_string(int purpose);
 STATIC int handle_response_fetch_hsdesc_v3(dir_connection_t *conn,
                                           const response_handler_args_t *args);
 STATIC int handle_response_fetch_microdesc(dir_connection_t *conn,
-                                 const response_handler_args_t *args);
+                                          const response_handler_args_t *args);
 
 STATIC int handle_response_fetch_consensus(dir_connection_t *conn,
                                          const response_handler_args_t *args);

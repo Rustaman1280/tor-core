@@ -98,12 +98,14 @@ bridge_descriptor_wait_is_over(const bridge_info_t *bridge)
 static void
 bridge_end_descriptor_wait(bridge_info_t *bridge, const char *reason)
 {
-  (void)reason;
   if (bridge->descriptor_wait_over)
     return;
   bridge->descriptor_wait_over = true;
   router_dir_info_changed();
-
+  log_notice(LD_DIR, "Bridge at %s has not supplied its descriptor: %s. "
+             "Allowing other usable bridges to proceed.",
+             safe_str_client(fmt_addrport(&bridge->addr, bridge->port)),
+             reason);
 }
 
 /** Start the grace period once. Falling back from an authority to a direct

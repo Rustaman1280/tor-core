@@ -2676,6 +2676,8 @@ entry_guard_dir_succeeded(const circuit_guard_state_t *guard_state)
         approx_time()) {
     mark_primary_guards_maybe_reachable(gs);
   }
+  log_info(LD_GUARD, "Recorded directory response from %s without "
+           "confirming a traffic guard.", entry_guard_describe(guard));
 }
 
 /** Cancel the selection of *<b>guard_state_p</b> without declaring
@@ -4178,22 +4180,42 @@ guards_choose_consensus_guard(circuit_guard_state_t **guard_state_out,
   if (!chosen)
     return NULL;
 
+  if (!bridges && !chosen->is_primary) {
+    static ratelim_t failover_limit = RATELIM_INIT(60);
+    log_fn_ratelim(&failover_limit, LOG_NOTICE, LD_GUARD,
+                  "%s; trying the bounded sampled alternative for the "
+                  "consensus.", primaries_are_down ?
+                  "All primary guards have failed OR connectivity" :
+                  "Retrying a consensus directory request");
+  }
+  log_info(LD_GUARD, "Selected %s%s for consensus request.",
+           chosen->is_primary ? "primary guard " : "nonprimary guard ",
+           entry_guard_describe(chosen));
   return directory_guard_selected(chosen, NULL, guard_state_out);
 }
 
 /** Index non-consensus bootstrap documents independently: alternating
  * certificate and descriptor requests must not keep hitting the same failing
  * bridge for each document type. */
+static const struct {
+  uint8_t purpose;
+  const char *name;
+} bridge_dir_documents[BRIDGE_DIR_DOCUMENT_COUNT] = {
+  [BRIDGE_DIR_CERTIFICATE] = { DIR_PURPOSE_FETCH_CERTIFICATE, "certificates" },
+  [BRIDGE_DIR_MICRODESC] = { DIR_PURPOSE_FETCH_MICRODESC, "microdescriptors" },
+  [BRIDGE_DIR_SERVERDESC] = { DIR_PURPOSE_FETCH_SERVERDESC,
+                            "server descriptors" },
+  [BRIDGE_DIR_EXTRAINFO] = { DIR_PURPOSE_FETCH_EXTRAINFO, "extrainfo" },
+};
+
 static int
 bridge_dir_attempt_index(uint8_t purpose)
 {
-  switch (purpose) {
-    case DIR_PURPOSE_FETCH_CERTIFICATE: return 0;
-    case DIR_PURPOSE_FETCH_MICRODESC: return 1;
-    case DIR_PURPOSE_FETCH_SERVERDESC: return 2;
-    case DIR_PURPOSE_FETCH_EXTRAINFO: return 3;
-    default: return -1;
+  for (unsigned i = 0; i < ARRAY_LENGTH(bridge_dir_documents); ++i) {
+    if (bridge_dir_documents[i].purpose == purpose)
+      return i;
   }
+  return -1;
 }
 
 /** Record a committed directory launch, including synchronous failures.
@@ -4224,6 +4246,8 @@ entry_guard_note_directory_attempt(circuit_guard_state_t *state,
       }
       guard->next_consensus_attempt_msec = monotime_coarse_absolute_msec() +
         interval_msec;
+      log_info(LD_GUARD, "Starting %"PRIu64"-millisecond consensus attempt "
+               "cooldown for %s.", interval_msec, entry_guard_describe(guard));
     }
     return;
   }
@@ -4270,6 +4294,12 @@ guards_choose_bridge_dirguard(guard_selection_t *gs, int idx,
     entry_guard_restriction_free(rst);
     return NULL;
   }
+  static ratelim_t selection_limit = RATELIM_INIT(60);
+  log_fn_ratelim(&selection_limit, LOG_INFO, LD_GUARD,
+                "Selected configured bridge %s for %s, "
+                "using the least recently attempted eligible "
+                "bridge for this document type.",
+                entry_guard_describe(chosen), bridge_dir_documents[idx].name);
   return directory_guard_selected(chosen, rst, guard_state_out);
 }
 

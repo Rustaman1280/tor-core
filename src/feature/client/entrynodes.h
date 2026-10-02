@@ -80,6 +80,15 @@ typedef struct guard_pathbias_t {
 #define GUARD_REACHABLE_MAYBE 2
 /**@}*/
 
+/** Independently rotated bridge directory document types. */
+typedef enum {
+  BRIDGE_DIR_CERTIFICATE,
+  BRIDGE_DIR_MICRODESC,
+  BRIDGE_DIR_SERVERDESC,
+  BRIDGE_DIR_EXTRAINFO,
+  BRIDGE_DIR_DOCUMENT_COUNT
+} bridge_dir_document_t;
+
 /** An entry_guard_t represents our information about a chosen long-term
  * first hop, known as a "helper" node in the literature. We can't just
  * use a node_t, since we want to remember these even when we
@@ -155,7 +164,7 @@ struct entry_guard_t {
   uint64_t next_consensus_attempt_msec;
   /** Launch ordering for bridge certificate, microdescriptor, server
    * descriptor and extrainfo requests. Independent of traffic reachability. */
-  uint64_t last_bridge_dir_attempt[4];
+  uint64_t last_bridge_dir_attempt[BRIDGE_DIR_DOCUMENT_COUNT];
   /** How reachable do we consider this guard to be? One of
    * GUARD_REACHABLE_NO, GUARD_REACHABLE_YES, or GUARD_REACHABLE_MAYBE. */
   unsigned is_reachable : 2;

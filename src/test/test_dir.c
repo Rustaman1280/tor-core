@@ -7503,6 +7503,7 @@ test_dir_bridge_certificate_fulfillment(void *arg)
   conn->base_.state = DIR_CONN_STATE_CLIENT_READING;
   conn->base_.address = tor_strdup("192.0.2.1");
   conn->requested_resource = tor_strdup(resource);
+  conn->bridge_dir_request = true;
   const char *body = strstr(mode, "empty") ? "" : AUTHORITY_CERT_1;
   tor_asprintf(&response, "HTTP/1.0 %s\r\nContent-Length: %lu\r\n\r\n%s",
                http_error ? "404 Not Found" : "200 OK",
@@ -7526,8 +7527,10 @@ test_dir_bridge_certificate_fulfillment(void *arg)
     }
   }
   if (complete) {
+    expect_no_log_msg_containing("Bridge directory request to ");
     expect_log_msg_containing("Successfully loaded certificates from fetch.");
   } else {
+    expect_log_msg_containing("Bridge directory request to ");
     expect_no_log_msg_containing(
                               "Successfully loaded certificates from fetch.");
   }

@@ -756,6 +756,7 @@ dir_test_consensus_request(directory_request_t *req)
   dir_test_consensus_conn = dir;
   dir->guard_state = req->guard_state;
   req->guard_state = NULL;
+  dir->bridge_dir_request = req->bridge_dir_request;
   dir->base_.purpose = req->dir_purpose;
   dir->base_.state = DIR_CONN_STATE_CLIENT_READING;
   dir->requested_resource = tor_strdup(req->resource);

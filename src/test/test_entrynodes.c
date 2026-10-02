@@ -3951,6 +3951,7 @@ test_entry_guard_consensus_primary_failure(void *arg)
   entry_guard_cancel(&state);
   setup_full_capture_of_logs(LOG_NOTICE);
   tt_ptr_op(guards_choose_consensus_guard(&state, NULL), OP_EQ, node);
+  expect_log_msg_containing("All primary guards have failed OR connectivity");
   teardown_capture_of_logs();
   entry_guard_t *spare = entry_guard_handle_get(state->guard);
   entry_guard_note_directory_attempt(state, NULL,
@@ -4535,6 +4536,7 @@ bridge_descriptor_request(directory_request_t *req)
   memcpy(dir->identity_digest, req->digest, DIGEST_LEN);
   dir->guard_state = req->guard_state;
   req->guard_state = NULL;
+  dir->bridge_dir_request = req->bridge_dir_request;
   smartlist_t *connections = get_connection_array();
   dir->base_.conn_array_index = smartlist_len(connections);
   smartlist_add(connections, TO_CONN(dir));
@@ -4592,13 +4594,16 @@ test_entry_guard_bridge_document_failover(void *arg)
     dir_server_add(trusted_dir_server_new("test", "192.0.2.3",
         80, 9001, NULL, "test authority id!!!",
         "test authority v3!!!", V3_DIRINFO, 1));
-    tt_u64_op(primary->last_bridge_dir_attempt[0], OP_EQ, 0);
+    tt_u64_op(primary->last_bridge_dir_attempt[BRIDGE_DIR_CERTIFICATE],
+              OP_EQ, 0);
     /* Certificate status initializes from wall time, which can tick beyond
      * the cached approximate time while this fixture is being prepared. */
     authority_certs_fetch_missing(NULL, time(NULL) + 60, primary->identity);
     tt_assert(bridge_descriptor_dir);
     tt_ptr_op(bridge_descriptor_dir->guard_state, OP_EQ, NULL);
-    tt_u64_op(primary->last_bridge_dir_attempt[0], OP_GT, 0);
+    tt_assert(bridge_descriptor_dir->bridge_dir_request);
+    tt_u64_op(primary->last_bridge_dir_attempt[BRIDGE_DIR_CERTIFICATE],
+              OP_GT, 0);
     const char *response = strstr(testcase->setup_data, "invalid") ?
       "HTTP/1.0 200 OK\r\nContent-Length: 7\r\n\r\ninvalid" :
       "HTTP/1.0 503 Busy\r\nContent-Length: 0\r\n\r\n";
@@ -4606,6 +4611,7 @@ test_entry_guard_bridge_document_failover(void *arg)
     connection_dir_reached_eof(bridge_descriptor_dir);
     close_closeable_connections();
     bridge_descriptor_dir = NULL;
+    expect_log_msg_containing("Bridge directory request to ");
     tt_int_op(primary->is_reachable, OP_EQ, GUARD_REACHABLE_YES);
     tt_assert(!primary->is_pending);
     /* The hinted failure consumed a turn even though it owned no state. */
@@ -4616,7 +4622,8 @@ test_entry_guard_bridge_document_failover(void *arg)
     entry_guard_cancel(&state);
 
     /* A multi-hop request to the same endpoint is not a bridge attempt. */
-    uint64_t last_attempt = primary->last_bridge_dir_attempt[0];
+    uint64_t last_attempt =
+      primary->last_bridge_dir_attempt[BRIDGE_DIR_CERTIFICATE];
     directory_request_t *req =
       directory_request_new(DIR_PURPOSE_FETCH_CERTIFICATE);
     directory_request_set_directory_id_digest(req, primary->identity);
@@ -4626,12 +4633,15 @@ test_entry_guard_bridge_document_failover(void *arg)
     directory_initiate_request(req);
     directory_request_free(req);
     tt_assert(bridge_descriptor_dir);
-    tt_u64_op(primary->last_bridge_dir_attempt[0], OP_EQ, last_attempt);
+    tt_assert(!bridge_descriptor_dir->bridge_dir_request);
+    tt_u64_op(primary->last_bridge_dir_attempt[BRIDGE_DIR_CERTIFICATE],
+              OP_EQ, last_attempt);
     mock_clean_saved_logs();
     buf_add(bridge_descriptor_dir->base_.inbuf, response, strlen(response));
     connection_dir_reached_eof(bridge_descriptor_dir);
     close_closeable_connections();
     bridge_descriptor_dir = NULL;
+    expect_no_log_msg_containing("Bridge directory request to ");
     goto done;
   }
   for (int round = 0; round < 6; ++round) {
@@ -4665,6 +4675,12 @@ test_entry_guard_bridge_document_failover(void *arg)
       connection_dir_reached_eof(bridge_descriptor_dir);
       close_closeable_connections();
       bridge_descriptor_dir = NULL;
+      if (round == 0 && k == 0) {
+        expect_log_msg_containing("Subsequent attempts will give other");
+        expect_log_msg_containing("Bridge directory request to ");
+      } else {
+        expect_no_log_msg_containing("Subsequent attempts will give other");
+      }
       mock_clean_saved_logs();
       tt_int_op(g->is_reachable, OP_NE, GUARD_REACHABLE_NO);
       tt_i64_op(g->failing_since, OP_EQ, 0);

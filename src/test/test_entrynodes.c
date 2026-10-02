@@ -3696,12 +3696,16 @@ test_entry_guard_establishment_bridge_retry(void *arg)
   tt_ptr_op(entry_guard_handle_get(bridge_retry_state->guard), OP_EQ, g);
   /* Model a completed link and a successful circuit/directory response. */
   channel_change_state_open(bridge_retry_chan);
-  tt_int_op(entry_guard_succeeded(&bridge_retry_state), OP_EQ,
-            GUARD_USABLE_NOW);
+  if (cached) {
+    tt_int_op(entry_guard_succeeded(&bridge_retry_state), OP_EQ,
+              GUARD_USABLE_NOW);
+  } else {
+    entry_guard_dir_succeeded(bridge_retry_state);
+  }
   node->ri = &ri; /* A successful descriptor response supplies this too. */
   tt_int_op(g->is_reachable, OP_EQ, GUARD_REACHABLE_YES);
   tt_int_op(g->is_pending, OP_EQ, 0);
-  tt_int_op(g->confirmed_idx, OP_EQ, 0);
+  tt_int_op(g->confirmed_idx, OP_EQ, cached ? 0 : -1);
   missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 1, 1);
   tt_ptr_op(missing, OP_EQ, NULL);
 

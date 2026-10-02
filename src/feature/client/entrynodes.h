@@ -400,6 +400,7 @@ typedef enum {
 } guard_usable_t;
 
 guard_usable_t entry_guard_succeeded(circuit_guard_state_t **guard_state_p);
+void entry_guard_dir_succeeded(const circuit_guard_state_t *guard_state);
 void entry_guard_cancel(circuit_guard_state_t **guard_state_p);
 struct entry_guard_handle_t *entry_guard_handle_from_state(
     const circuit_guard_state_t *state);

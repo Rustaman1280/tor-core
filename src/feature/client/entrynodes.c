@@ -2393,18 +2393,10 @@ entry_guards_note_guard_failure(guard_selection_t *gs,
   router_dir_info_changed();
 }
 
-/**
- * Note that we successfully connected to, and built a circuit through
- * <b>guard</b>. Given the old guard-state of the circuit in <b>old_state</b>,
- * return the new guard-state of the circuit.
- *
- * Be aware: the circuit is only usable when its guard-state becomes
- * GUARD_CIRC_STATE_COMPLETE.
- **/
-STATIC unsigned
-entry_guards_note_guard_success(guard_selection_t *gs,
-                                entry_guard_t *guard,
-                                unsigned old_state)
+/** Record evidence of connectivity without confirming or promoting a guard.
+ * Return the previous connectivity timestamp for primary retry decisions. */
+static time_t
+entry_guards_note_guard_reachable(guard_selection_t *gs, entry_guard_t *guard)
 {
   tor_assert(gs);
 
@@ -2428,6 +2420,25 @@ entry_guards_note_guard_success(guard_selection_t *gs,
   guard->is_pending = 0;
   if (guard->is_filtered_guard)
     guard->is_usable_filtered_guard = 1;
+
+  return last_time_on_internet;
+}
+
+/**
+ * Note that we successfully connected to, and built a circuit through
+ * <b>guard</b>. Given the old guard-state of the circuit in <b>old_state</b>,
+ * return the new guard-state of the circuit.
+ *
+ * Be aware: the circuit is only usable when its guard-state becomes
+ * GUARD_CIRC_STATE_COMPLETE.
+ **/
+STATIC unsigned
+entry_guards_note_guard_success(guard_selection_t *gs,
+                                entry_guard_t *guard,
+                                unsigned old_state)
+{
+  const time_t last_time_on_internet =
+    entry_guards_note_guard_reachable(gs, guard);
 
   if (guard->confirmed_idx < 0) {
     make_guard_confirmed(gs, guard);
@@ -2634,6 +2645,27 @@ entry_guard_succeeded(circuit_guard_state_t **guard_state_p)
     return GUARD_USABLE_NOW;
   } else {
     return GUARD_MAYBE_USABLE_LATER;
+  }
+}
+
+/** A directory response proves connectivity, even if its HTTP status or
+ * body is unusable. It does not confirm a traffic guard or make a waiting
+ * traffic circuit usable. The caller retains ownership of the request state;
+ * expired guard handles are harmless. */
+void
+entry_guard_dir_succeeded(const circuit_guard_state_t *guard_state)
+{
+  entry_guard_t *guard = guard_state ?
+    entry_guard_handle_get(guard_state->guard) : NULL;
+  if (!guard)
+    return;
+  guard_selection_t *gs = guard->in_selection;
+  const time_t last_time_on_internet =
+    entry_guards_note_guard_reachable(gs, guard);
+  if (!guard->is_primary &&
+      last_time_on_internet + get_internet_likely_down_interval() <
+        approx_time()) {
+    mark_primary_guards_maybe_reachable(gs);
   }
 }
 

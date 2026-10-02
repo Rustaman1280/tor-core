@@ -2080,14 +2080,9 @@ connection_dir_client_reached_eof(dir_connection_t *conn)
             compression);
 
   if (conn->guard_state) {
-    /* we count the connection as successful once we can read from it.  We do
-     * not, however, delay use of the circuit here, since it's just for a
-     * one-hop directory request. */
-    /* XXXXprop271 note that this will not do the right thing for other
-     * waiting circuits that would be triggered by this circuit becoming
-     * complete/usable. But that's ok, I think.
-     */
-    entry_guard_succeeded(&conn->guard_state);
+    /* A directory response proves connectivity, not suitability as a traffic
+     * guard. Do not confirm or promote a sampled directory alternative. */
+    entry_guard_dir_succeeded(conn->guard_state);
     circuit_guard_state_free(conn->guard_state);
     conn->guard_state = NULL;
   }

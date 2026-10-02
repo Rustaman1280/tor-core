@@ -2763,7 +2763,7 @@ static void
 mock_directory_initiate_request(directory_request_t *req)
 {
   if (req->guard_state) {
-    circuit_guard_state_free(req->guard_state);
+    entry_guard_cancel(&req->guard_state);
   }
 }
 
@@ -3612,7 +3612,9 @@ bridge_retry_directory_request(directory_request_t *req)
 {
   ++bridge_retry_requests;
   tor_assert(req->guard_state);
-  bridge_retry_launch(&req->or_addr_port, req->digest, req->guard_state);
+  circuit_guard_state_t *state = req->guard_state;
+  req->guard_state = NULL;
+  bridge_retry_launch(&req->or_addr_port, req->digest, state);
 }
 
 static void

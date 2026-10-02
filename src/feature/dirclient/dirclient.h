@@ -127,9 +127,8 @@ struct directory_request_t {
   struct config_line_t *additional_headers;
   /** Hidden-service-specific information for v3+. */
   const hs_ident_dir_conn_t *hs_ident;
-  /** Used internally to directory.c: gets informed when the attempt to
-   * connect to the directory succeeds or fails, if that attempt bears on the
-   * directory's usability as a directory guard. */
+  /** Owned selection state, transferred to the connection at launch.
+   * Freeing an unlaunched request cancels the selection. */
   struct circuit_guard_state_t *guard_state;
 };
 

@@ -963,6 +963,8 @@ directory_request_free_(directory_request_t *req)
 {
   if (req == NULL)
     return;
+  if (req->guard_state)
+    entry_guard_cancel(&req->guard_state);
   config_free_lines(req->additional_headers);
   tor_free(req);
 }
@@ -1107,13 +1109,13 @@ directory_request_fetch_set_hs_ident(directory_request_t *req,
   }
   req->hs_ident = ident;
 }
-/** Set a static circuit_guard_state_t object to affliate with the request in
- * <b>req</b>.  This object will receive notification when the attempt to
- * connect to the guard either succeeds or fails. */
+/** Transfer ownership of <b>state</b> to <b>req</b>. The request cancels an
+ * unused selection when freed, or transfers it to the directory connection. */
 void
 directory_request_set_guard_state(directory_request_t *req,
                                   circuit_guard_state_t *state)
 {
+  tor_assert(!req->guard_state);
   req->guard_state = state;
 }
 
@@ -1248,7 +1250,7 @@ directory_initiate_request,(directory_request_t *request))
     tor_assert_nonfatal(
                ! directory_request_dir_contact_info_specified(request));
     if (directory_request_set_dir_from_routerstatus(request) < 0) {
-      return; // or here XXXX
+      return; /* The request still owns its unused guard selection. */
     }
   }
 
@@ -1260,7 +1262,6 @@ directory_initiate_request,(directory_request_t *request))
   const dir_indirection_t indirection = request->indirection;
   const char *resource = request->resource;
   const hs_ident_dir_conn_t *hs_ident = request->hs_ident;
-  circuit_guard_state_t *guard_state = request->guard_state;
 
   tor_assert(or_addr_port->port || dir_addr_port->port);
   tor_assert(digest);
@@ -1355,8 +1356,8 @@ directory_initiate_request,(directory_request_t *request))
     }
 
     // In this case we should not have picked a directory guard.
-    if (BUG(guard_state)) {
-      entry_guard_cancel(&guard_state);
+    if (BUG(request->guard_state)) {
+      entry_guard_cancel(&request->guard_state);
     }
 
     // XXXX This is the case where we replace.
@@ -1397,11 +1398,12 @@ directory_initiate_request,(directory_request_t *request))
 
     // In this case we should not have a directory guard; we'll
     // get a regular guard later when we build the circuit.
-    if (BUG(anonymized_connection && guard_state)) {
-      entry_guard_cancel(&guard_state);
+    if (BUG(anonymized_connection && request->guard_state)) {
+      entry_guard_cancel(&request->guard_state);
     }
 
-    conn->guard_state = guard_state;
+    conn->guard_state = request->guard_state;
+    request->guard_state = NULL;
 
     /* make an AP connection
      * populate it and add it at the right state

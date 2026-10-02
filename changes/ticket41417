@@ -1,0 +1,12 @@
+  o Minor bugfixes (directory downloads):
+    - Retry failed consensus downloads through a bounded set of directory
+      guards, with a ten-minute interval between attempts through each guard.
+      Bridge clients can try all configured bridges. Clients with one
+      configured bridge, including Snowflake, instead use a randomized
+      30-to-60-second interval, subject to download backoff. Also improve
+      diagnostics for incomplete directory responses. Fixes bug 41417;
+      bugfix on 0.3.0.1-alpha.
+    - Allow bootstrap to continue when a bridge's initial descriptor fetch
+      fails or times out, or its configured transport is unavailable.
+      This prevents malicious bridges from blocking bootstrap progress.
+      Fixes bug 41417; bugfix on 0.3.0.1-alpha.

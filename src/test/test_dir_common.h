@@ -9,6 +9,29 @@
 #include "core/or/or.h"
 #include "feature/nodelist/networkstatus.h"
 
+#define REASONABLY_FUTURE " reasonably-future"
+#define REASONABLY_PAST " reasonably-past"
+
+struct or_state_t;
+struct node_t;
+struct directory_request_t;
+struct dir_connection_t;
+struct testcase_t;
+extern struct or_state_t *guard_test_state;
+extern networkstatus_t *guard_test_consensus;
+extern smartlist_t *guard_test_nodes;
+extern const struct testcase_setup_t guard_test_network;
+struct or_state_t *guard_test_get_state(void);
+networkstatus_t *guard_test_live_consensus(time_t now, int flavor);
+const struct node_t *guard_test_node_by_id(const char *id);
+struct node_t *guard_test_mutable_node(const char *id);
+void guard_test_node_free(struct node_t *node);
+void *guard_test_network_setup(const struct testcase_t *testcase);
+int guard_test_network_cleanup(const struct testcase_t *testcase, void *ptr);
+int dir_test_have_minimum_info(void);
+void *dir_test_setup_connections(void);
+void dir_test_cleanup_connections(void *dispatcher);
+
 #define TEST_DIR_ROUTER_ID_1 3
 #define TEST_DIR_ROUTER_ID_2 5
 #define TEST_DIR_ROUTER_ID_3 33

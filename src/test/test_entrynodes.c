@@ -80,6 +80,7 @@
 #include "feature/nodelist/routerstatus_st.h"
 
 #include "test/test_helpers.h"
+#include "test/test_dir_common.h"
 #include "test/log_test_helpers.h"
 
 #include "lib/container/bloomfilt.h"
@@ -93,185 +94,6 @@
  * More tests for set_from_config(): Multiple nodes, use fingerprints,
  *                                   use country codes.
  */
-
-/** Dummy Tor state used in unittests. */
-static or_state_t *dummy_state = NULL;
-static or_state_t *
-get_or_state_replacement(void)
-{
-  return dummy_state;
-}
-
-static networkstatus_t *dummy_consensus = NULL;
-
-static smartlist_t *big_fake_net_nodes = NULL;
-
-static const smartlist_t *
-bfn_mock_nodelist_get_list(void)
-{
-  return big_fake_net_nodes;
-}
-
-static networkstatus_t *
-bfn_mock_networkstatus_get_reasonably_live_consensus(time_t now, int flavor)
-{
-  (void)now;
-  (void)flavor;
-  return dummy_consensus;
-}
-
-static const node_t *
-bfn_mock_node_get_by_id(const char *id)
-{
-  SMARTLIST_FOREACH(big_fake_net_nodes, node_t *, n,
-                    if (fast_memeq(n->identity, id, 20))
-                      return n);
-
-  return NULL;
-}
-
-static int
-mock_router_have_minimum_dir_info(void)
-{
-  return 1;
-}
-
-/* Helper function to free a test node. */
-static void
-test_node_free(node_t *n)
-{
-  tor_free(n->rs);
-  tor_free(n->md->onion_curve25519_pkey);
-  short_policy_free(n->md->exit_policy);
-  tor_free(n->md);
-  tor_free(n);
-}
-
-/* Unittest cleanup function: Cleanup the fake network. */
-static int
-big_fake_network_cleanup(const struct testcase_t *testcase, void *ptr)
-{
-  (void) testcase;
-  (void) ptr;
-
-  if (big_fake_net_nodes) {
-    SMARTLIST_FOREACH(big_fake_net_nodes, node_t *, n, {
-      test_node_free(n);
-    });
-    smartlist_free(big_fake_net_nodes);
-  }
-
-  UNMOCK(nodelist_get_list);
-  UNMOCK(node_get_by_id);
-  UNMOCK(get_or_state);
-  UNMOCK(networkstatus_get_reasonably_live_consensus);
-  or_state_free(dummy_state);
-  dummy_state = NULL;
-  tor_free(dummy_consensus);
-
-  return 1; /* NOP */
-}
-
-#define REASONABLY_FUTURE " reasonably-future"
-#define REASONABLY_PAST " reasonably-past"
-
-/* Unittest setup function: Setup a fake network. */
-static void *
-big_fake_network_setup(const struct testcase_t *testcase)
-{
-  int i;
-
-  /* These are minimal node_t objects that only contain the aspects of node_t
-   * that we need for entrynodes.c. */
-  const int N_NODES = 271;
-
-  const char *argument = testcase->setup_data;
-  int reasonably_future_consensus = 0, reasonably_past_consensus = 0;
-  if (argument) {
-    reasonably_future_consensus = strstr(argument, REASONABLY_FUTURE) != NULL;
-    reasonably_past_consensus = strstr(argument, REASONABLY_PAST) != NULL;
-  }
-
-  big_fake_net_nodes = smartlist_new();
-  for (i = 0; i < N_NODES; ++i) {
-    curve25519_secret_key_t curve25519_secret_key;
-
-    node_t *n = tor_malloc_zero(sizeof(node_t));
-    n->md = tor_malloc_zero(sizeof(microdesc_t));
-
-    /* Generate curve25519 key for this node */
-    n->md->onion_curve25519_pkey =
-      tor_malloc_zero(sizeof(curve25519_public_key_t));
-    curve25519_secret_key_generate(&curve25519_secret_key, 0);
-    curve25519_public_key_generate(n->md->onion_curve25519_pkey,
-                                   &curve25519_secret_key);
-
-    crypto_rand(n->identity, sizeof(n->identity));
-    n->rs = tor_malloc_zero(sizeof(routerstatus_t));
-
-    memcpy(n->rs->identity_digest, n->identity, DIGEST_LEN);
-
-    n->is_running = n->is_valid = n->is_fast = n->is_stable = 1;
-
-    /* Note: all these guards have the same address, so you'll need to
-     * disable EnforceDistinctSubnets when a restriction is applied. */
-    tor_addr_from_ipv4h(&n->rs->ipv4_addr, 0x04020202);
-    n->rs->ipv4_orport = 1234;
-    n->rs->is_v2_dir = 1;
-    n->rs->has_bandwidth = 1;
-    n->rs->bandwidth_kb = 30;
-
-    /* Make a random nickname for each node */
-    {
-      char nickname_binary[8];
-      crypto_rand(nickname_binary, sizeof(nickname_binary));
-      base32_encode(n->rs->nickname, sizeof(n->rs->nickname),
-                    nickname_binary, sizeof(nickname_binary));
-    }
-
-    /* Call half of the nodes a possible guard. */
-    if (i % 2 == 0) {
-      n->is_possible_guard = 1;
-      n->rs->guardfraction_percentage = 100;
-      n->rs->has_guardfraction = 1;
-      n->rs->is_possible_guard = 1;
-    }
-
-    /* Make some of these nodes a possible exit */
-    if (i % 7 == 0) {
-      n->md->exit_policy = parse_short_policy("accept 443");
-    }
-
-    n->nodelist_idx = smartlist_len(big_fake_net_nodes);
-    smartlist_add(big_fake_net_nodes, n);
-  }
-
-  dummy_state = or_state_new();
-  dummy_consensus = tor_malloc_zero(sizeof(networkstatus_t));
-  if (reasonably_future_consensus) {
-    /* Make the dummy consensus valid in 6 hours, and expiring in 7 hours. */
-    dummy_consensus->valid_after = approx_time() + 6*3600;
-    dummy_consensus->valid_until = approx_time() + 7*3600;
-  } else if (reasonably_past_consensus) {
-    /* Make the dummy consensus valid from 16 hours ago, but expired 12 hours
-     * ago. */
-    dummy_consensus->valid_after = approx_time() - 16*3600;
-    dummy_consensus->valid_until = approx_time() - 12*3600;
-  } else {
-    /* Make the dummy consensus valid for an hour either side of now. */
-    dummy_consensus->valid_after = approx_time() - 3600;
-    dummy_consensus->valid_until = approx_time() + 3600;
-  }
-
-  MOCK(nodelist_get_list, bfn_mock_nodelist_get_list);
-  MOCK(node_get_by_id, bfn_mock_node_get_by_id);
-  MOCK(get_or_state,
-       get_or_state_replacement);
-  MOCK(networkstatus_get_reasonably_live_consensus,
-       bfn_mock_networkstatus_get_reasonably_live_consensus);
-  /* Return anything but NULL (it's interpreted as test fail) */
-  return (void*)testcase;
-}
 
 static time_t
 mock_randomize_time_no_randomization(time_t a, time_t b)
@@ -722,9 +544,9 @@ test_entry_guard_parse_from_state_full(void *arg)
 
   MOCK(entry_guard_is_listed, mock_entry_guard_is_listed);
 
-  dummy_state = state;
+  guard_test_state = state;
   MOCK(get_or_state,
-       get_or_state_replacement);
+       guard_test_get_state);
 
   tt_int_op(r, OP_EQ, 0);
   tt_assert(lines);
@@ -864,9 +686,9 @@ test_entry_guard_parse_from_state_broken(void *arg)
   int r = config_get_lines(STATE, &lines, 0);
   char *msg = NULL;
 
-  dummy_state = state;
+  guard_test_state = state;
   MOCK(get_or_state,
-       get_or_state_replacement);
+       guard_test_get_state);
 
   tt_int_op(r, OP_EQ, 0);
   tt_assert(lines);
@@ -941,14 +763,14 @@ test_entry_guard_choose_selection_initial(void *arg)
   (void)arg;
   guard_selection_type_t type = GS_TYPE_INFER;
   const char *name = choose_guard_selection(get_options(),
-                                            dummy_consensus, NULL, &type);
+                                            guard_test_consensus, NULL, &type);
   tt_str_op(name, OP_EQ, "default");
   tt_int_op(type, OP_EQ, GS_TYPE_NORMAL);
 
   /* If we're using bridges, we get the bridge selection. */
   get_options_mutable()->UseBridges = 1;
   name = choose_guard_selection(get_options(),
-                                dummy_consensus, NULL, &type);
+                                guard_test_consensus, NULL, &type);
   tt_str_op(name, OP_EQ, "bridges");
   tt_int_op(type, OP_EQ, GS_TYPE_BRIDGE);
   get_options_mutable()->UseBridges = 0;
@@ -959,7 +781,7 @@ test_entry_guard_choose_selection_initial(void *arg)
   get_options_mutable()->EntryNodes = routerset_new();
   routerset_parse(get_options_mutable()->EntryNodes, "1.0.0.0/8", "foo");
   name = choose_guard_selection(get_options(),
-                                dummy_consensus, NULL, &type);
+                                guard_test_consensus, NULL, &type);
   tt_str_op(name, OP_EQ, "restricted");
   tt_int_op(type, OP_EQ, GS_TYPE_RESTRICTED);
 
@@ -974,7 +796,7 @@ test_entry_guard_add_single_guard(void *arg)
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
 
   /* 1: Add a single guard to the sample. */
-  node_t *n1 = smartlist_get(big_fake_net_nodes, 0);
+  node_t *n1 = smartlist_get(guard_test_nodes, 0);
   time_t now = approx_time();
   tt_assert(n1->is_possible_guard == 1);
   entry_guard_t *g1 = entry_guard_add_to_sample(gs, n1);
@@ -1020,7 +842,7 @@ test_entry_guard_node_filter(void *arg)
   entry_guard_t *g[NUM];
   int i;
   for (i=0; i < NUM; ++i) {
-    n[i] = smartlist_get(big_fake_net_nodes, i*2); // even ones are guards.
+    n[i] = smartlist_get(guard_test_nodes, i*2); // even ones are guards.
     g[i] = entry_guard_add_to_sample(gs, n[i]);
 
     // everything starts out filtered-in
@@ -1081,9 +903,9 @@ test_entry_guard_node_filter(void *arg)
 
   /* Now make sure we have no live consensus, and no nodes.  Nothing should
    * pass the filter any more. */
-  tor_free(dummy_consensus);
-  dummy_consensus = NULL;
-  SMARTLIST_FOREACH(big_fake_net_nodes, node_t *, node, {
+  tor_free(guard_test_consensus);
+  guard_test_consensus = NULL;
+  SMARTLIST_FOREACH(guard_test_nodes, node_t *, node, {
     memset(node->identity, 0xff, 20);
   });
   entry_guards_update_filtered_sets(gs);
@@ -1120,11 +942,11 @@ test_entry_guard_expand_sample(void *arg)
   // Make sure everything we got was from our fake node list, and everything
   // was unique.
   SMARTLIST_FOREACH_BEGIN(gs->sampled_entry_guards, entry_guard_t *, g) {
-    const node_t *n = bfn_mock_node_get_by_id(g->identity);
+    const node_t *n = guard_test_node_by_id(g->identity);
     tt_assert(n);
     tt_ptr_op(NULL, OP_EQ, digestmap_get(node_by_id, g->identity));
     digestmap_set(node_by_id, g->identity, (void*) n);
-    int idx = smartlist_pos(big_fake_net_nodes, n);
+    int idx = smartlist_pos(guard_test_nodes, n);
     // The even ones are the guards; make sure we got guards.
     tt_int_op(idx & 1, OP_EQ, 0);
   } SMARTLIST_FOREACH_END(g);
@@ -1166,7 +988,7 @@ test_entry_guard_expand_sample(void *arg)
   routerset_free(get_options_mutable()->ExcludeNodes);
   get_options_mutable()->ExcludeNodes = routerset_new();
   routerset_parse(get_options_mutable()->ExcludeNodes, "144.144.0.0/16", "");
-  SMARTLIST_FOREACH(big_fake_net_nodes, node_t *, n, {
+  SMARTLIST_FOREACH(guard_test_nodes, node_t *, n, {
     if (n_sl_idx % 64 != 0) {
       tor_addr_from_ipv4h(&n->rs->ipv4_addr, 0x90903030);
     }
@@ -1201,10 +1023,10 @@ test_entry_guard_expand_sample_small_net(void *arg)
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
 
   /* Fun corner case: not enough guards to make up our whole sample size. */
-  SMARTLIST_FOREACH(big_fake_net_nodes, node_t *, n, {
+  SMARTLIST_FOREACH(guard_test_nodes, node_t *, n, {
     if (n_sl_idx >= 15) {
-      test_node_free(n);
-      SMARTLIST_DEL_CURRENT(big_fake_net_nodes, n);
+      guard_test_node_free(n);
+      SMARTLIST_DEL_CURRENT(guard_test_nodes, n);
     } else {
       tor_addr_make_unspec(&n->rs->ipv4_addr); // make the filter reject this.
     }
@@ -1250,7 +1072,7 @@ test_entry_guard_update_from_consensus_status(void *arg)
    * do that would be to take away their guard flag. */
   for (i = 0; i < 5; ++i) {
     entry_guard_t *g = smartlist_get(gs->sampled_entry_guards, i);
-    node_t *n = (node_t*) bfn_mock_node_get_by_id(g->identity);
+    node_t *n = (node_t*) guard_test_node_by_id(g->identity);
     tt_assert(n);
     n->is_possible_guard = 0;
   }
@@ -1258,13 +1080,13 @@ test_entry_guard_update_from_consensus_status(void *arg)
   update_approx_time(start + 30);
   {
     /* try this with no live networkstatus. Nothing should happen! */
-    ns_tmp = dummy_consensus;
-    dummy_consensus = NULL;
+    ns_tmp = guard_test_consensus;
+    guard_test_consensus = NULL;
     sampled_guards_update_from_consensus(gs);
     tt_i64_op(smartlist_len(gs->sampled_entry_guards), OP_EQ, n_sampled_pre);
     tt_i64_op(num_reachable_filtered_guards(gs, NULL), OP_EQ, n_filtered_pre);
     /* put the networkstatus back. */
-    dummy_consensus = ns_tmp;
+    guard_test_consensus = ns_tmp;
     ns_tmp = NULL;
   }
 
@@ -1289,7 +1111,7 @@ test_entry_guard_update_from_consensus_status(void *arg)
   /* Now re-list one, and remove one completely. */
   {
     entry_guard_t *g = smartlist_get(gs->sampled_entry_guards, 0);
-    node_t *n = (node_t*) bfn_mock_node_get_by_id(g->identity);
+    node_t *n = (node_t*) guard_test_node_by_id(g->identity);
     tt_assert(n);
     n->is_possible_guard = 1;
   }
@@ -1297,10 +1119,10 @@ test_entry_guard_update_from_consensus_status(void *arg)
     /* try removing the node, to make sure we don't crash on an absent node
      */
     entry_guard_t *g = smartlist_get(gs->sampled_entry_guards, 5);
-    node_t *n = (node_t*) bfn_mock_node_get_by_id(g->identity);
+    node_t *n = (node_t*) guard_test_node_by_id(g->identity);
     tt_assert(n);
-    smartlist_remove(big_fake_net_nodes, n);
-    test_node_free(n);
+    smartlist_remove(guard_test_nodes, n);
+    guard_test_node_free(n);
   }
   update_approx_time(start + 300);
   sampled_guards_update_from_consensus(gs);
@@ -1354,7 +1176,7 @@ test_entry_guard_update_from_consensus_repair(void *arg)
   for (i = 0; i < 3; ++i) {
     /* these will get a date. */
     entry_guard_t *g = smartlist_get(gs->sampled_entry_guards, i);
-    node_t *n = (node_t*) bfn_mock_node_get_by_id(g->identity);
+    node_t *n = (node_t*) guard_test_node_by_id(g->identity);
     tt_assert(n);
     n->is_possible_guard = 0;
     g->currently_listed = 0;
@@ -1420,7 +1242,7 @@ test_entry_guard_update_from_consensus_remove(void *arg)
   /* 0: unlisted for a day. (keep this) */
   {
     entry_guard_t *g = smartlist_get(gs->sampled_entry_guards, 0);
-    node_t *n = (node_t*) bfn_mock_node_get_by_id(g->identity);
+    node_t *n = (node_t*) guard_test_node_by_id(g->identity);
     tt_assert(n);
     n->is_possible_guard = 0;
     g->currently_listed = 0;
@@ -1430,7 +1252,7 @@ test_entry_guard_update_from_consensus_remove(void *arg)
   /* 1: unlisted for a year. (remove this) */
   {
     entry_guard_t *g = smartlist_get(gs->sampled_entry_guards, 1);
-    node_t *n = (node_t*) bfn_mock_node_get_by_id(g->identity);
+    node_t *n = (node_t*) guard_test_node_by_id(g->identity);
     tt_assert(n);
     n->is_possible_guard = 0;
     g->currently_listed = 0;
@@ -1629,7 +1451,7 @@ test_entry_guard_sample_reachable_filtered_empty(void *arg)
   (void)arg;
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
   /* What if we try to sample from a set of 0? */
-  SMARTLIST_FOREACH(big_fake_net_nodes, node_t *, n,
+  SMARTLIST_FOREACH(guard_test_nodes, node_t *, n,
                     n->is_possible_guard = 0);
 
   entry_guard_t *g = first_reachable_filtered_entry_guard(gs, NULL, 0);
@@ -1769,7 +1591,7 @@ test_entry_guard_manage_primary(void *arg)
   /* Do some dirinfo checks */
   {
     /* Check that we have all required dirinfo for the primaries (that's done
-     * in big_fake_network_setup()) */
+     * in guard_test_network_setup()) */
     char *dir_info_str =
       guard_selection_get_err_str_if_dir_info_missing(gs, 0, 0, 0);
     tt_assert(!dir_info_str);
@@ -2541,7 +2363,7 @@ upgrade_circuits_setup(const struct testcase_t *testcase)
   const int make_circ1_succeed = strstr(argument, "c1-done") != NULL;
   const int make_circ2_succeed = strstr(argument, "c2-done") != NULL;
 
-  big_fake_network_setup(testcase);
+  guard_test_network_setup(testcase);
 
   /* We're going to set things up in a state where a circuit will be ready to
    * be upgraded.  Each test can make a single change (or not) that should
@@ -2616,7 +2438,7 @@ upgrade_circuits_cleanup(const struct testcase_t *testcase, void *ptr)
   circuit_free_(TO_CIRCUIT(data->circ1));
   circuit_free_(TO_CIRCUIT(data->circ2));
   tor_free(data);
-  return big_fake_network_cleanup(testcase, NULL);
+  return guard_test_network_cleanup(testcase, NULL);
 }
 
 static void
@@ -3116,7 +2938,7 @@ helper_setup_vanguard_list(or_options_t *options)
   /* Add some nodes to the vanguard L2 list */
   options->HSLayer2Nodes = routerset_new();
   for (i = 0; i < 10 ; i += 2) {
-    node_t *vanguard_node = smartlist_get(big_fake_net_nodes, i);
+    node_t *vanguard_node = smartlist_get(guard_test_nodes, i);
     tt_assert(vanguard_node->is_possible_guard);
     routerset_parse(options->HSLayer2Nodes, vanguard_node->rs->nickname, "l2");
   }
@@ -3124,7 +2946,7 @@ helper_setup_vanguard_list(or_options_t *options)
    * (L2 list and L3 list should be disjoint for this test to work) */
   options->HSLayer3Nodes = routerset_new();
   for (i = 10; i < 20 ; i += 2) {
-    node_t *vanguard_node = smartlist_get(big_fake_net_nodes, i);
+    node_t *vanguard_node = smartlist_get(guard_test_nodes, i);
     tt_assert(vanguard_node->is_possible_guard);
     routerset_parse(options->HSLayer3Nodes, vanguard_node->rs->nickname, "l3");
   }
@@ -3211,7 +3033,7 @@ static void
 test_entry_guard_layer2_guards(void *arg)
 {
   (void) arg;
-  MOCK(router_have_minimum_dir_info, mock_router_have_minimum_dir_info);
+  MOCK(router_have_minimum_dir_info, dir_test_have_minimum_info);
 
   /* First check the enable/disable switch */
   get_options_mutable()->VanguardsLiteEnabled = 0;
@@ -3331,33 +3153,10 @@ establishment_connect(const tor_addr_t *addr, uint16_t port,
   return conn;
 }
 
-/* These integration tests invoke real connection handlers without running
- * Tor's main loop. The fixture supplies the subsystem initialization normally
- * performed before those handlers run, including nonzero bandwidth buckets. */
-static void *
-establishment_test_setup(void)
-{
-  void *dispatcher = helper_setup_pubsub(NULL);
-  tor_init_connection_lists();
-  hibernate_set_state_for_testing_(HIBERNATE_STATE_LIVE);
-  connection_bucket_init();
-  scheduler_init();
-  return dispatcher;
-}
-
-/* Test-owned connections, circuits, and channels are released before this
- * helper, while scheduler and pubsub dependencies are still available. */
-static void
-establishment_test_cleanup(void *dispatcher)
-{
-  scheduler_free_all();
-  helper_cleanup_pubsub(NULL, dispatcher);
-}
-
 static void
 test_entry_guard_establishment_failover(void *arg)
 {
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   (void)arg;
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
   circuit_guard_state_t *state = NULL;
@@ -3368,10 +3167,10 @@ test_entry_guard_establishment_failover(void *arg)
   MOCK(connection_or_connect, establishment_connect);
   /* Expected deployment parameters; the existing selection tests exercise
    * compiled defaults and configuration overrides. */
-  dummy_consensus->net_params = smartlist_new();
-  smartlist_add_strdup(dummy_consensus->net_params,
+  guard_test_consensus->net_params = smartlist_new();
+  smartlist_add_strdup(guard_test_consensus->net_params,
                       "guard-n-primary-dir-guards-to-use=2");
-  smartlist_add_strdup(dummy_consensus->net_params,
+  smartlist_add_strdup(guard_test_consensus->net_params,
                       "guard-n-primary-guards-to-use=2");
 
   for (int i = 0; i < 12; ++i) {
@@ -3421,12 +3220,12 @@ test_entry_guard_establishment_failover(void *arg)
   }
   channel_free_all();
   smartlist_free(failed);
-  SMARTLIST_FOREACH(dummy_consensus->net_params, char *, param,
+  SMARTLIST_FOREACH(guard_test_consensus->net_params, char *, param,
                     tor_free(param));
-  smartlist_free(dummy_consensus->net_params);
-  dummy_consensus->net_params = NULL;
+  smartlist_free(guard_test_consensus->net_params);
+  guard_test_consensus->net_params = NULL;
   guard_selection_free(gs);
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 static void
@@ -3586,7 +3385,7 @@ test_entry_guard_establishment_socket_pending(void *arg)
     WSAEWOULDBLOCK, WSAEINVAL,
 #endif
   };
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
   circuit_guard_state_t *state = NULL;
   channel_t *chan = NULL;
@@ -3630,7 +3429,7 @@ test_entry_guard_establishment_socket_pending(void *arg)
   channel_free_all();
   UNMOCK(tor_connect_socket);
   guard_selection_free(gs);
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 static void
@@ -3639,7 +3438,7 @@ test_entry_guard_establishment_sync_cache(void *arg)
   const struct testcase_t *testcase = arg;
   const int single_bridge = testcase->setup_data &&
     !strcmp(testcase->setup_data, "single-bridge");
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
   circuit_guard_state_t *state = NULL;
   channel_t *chan = NULL;
@@ -3723,7 +3522,7 @@ test_entry_guard_establishment_sync_cache(void *arg)
   } else {
     guard_selection_free(gs);
   }
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 /* Origin provenance is independent of guard attribution. In particular,
@@ -3733,7 +3532,7 @@ test_entry_guard_establishment_origin_cache(void *arg)
 {
   (void)arg;
   control_event_bootstrap(BOOTSTRAP_STATUS_STARTING, 0);
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
   circuit_guard_state_t *state = NULL;
   channel_t *chan = NULL;
@@ -3785,7 +3584,7 @@ test_entry_guard_establishment_origin_cache(void *arg)
   channel_free_all();
   UNMOCK(tor_connect_socket);
   guard_selection_free(gs);
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 /* Keep the downloader and guard selector real; replace the directory request
@@ -3822,9 +3621,9 @@ test_entry_guard_establishment_bridge_retry(void *arg)
   control_event_bootstrap(BOOTSTRAP_STATUS_STARTING, 0);
   const struct testcase_t *testcase = arg;
   const int cached = testcase->setup_data != NULL;
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   char *missing = NULL;
-  node_t *node = smartlist_get(big_fake_net_nodes, 0);
+  node_t *node = smartlist_get(guard_test_nodes, 0);
   routerinfo_t ri;
   memset(&ri, 0, sizeof(ri));
   ri.purpose = ROUTER_PURPOSE_BRIDGE;
@@ -3918,7 +3717,7 @@ test_entry_guard_establishment_bridge_retry(void *arg)
   UNMOCK(tor_connect_socket);
   entry_guards_free_all();
   bridges_free_all();
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 static const node_t *
@@ -3929,7 +3728,7 @@ establishment_node_by_nickname(const char *name, unsigned flags)
   if (name[0] != '$' ||
       base16_decode(digest, sizeof(digest), name + 1, HEX_DIGEST_LEN) < 0)
     return NULL;
-  return bfn_mock_node_get_by_id(digest);
+  return guard_test_node_by_id(digest);
 }
 
 static void
@@ -3938,7 +3737,7 @@ test_entry_guard_establishment_directory(void *arg)
   const struct testcase_t *testcase = arg;
   const int unguarded = testcase->setup_data &&
     !strcmp(testcase->setup_data, "unguarded");
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
   entry_connection_t *ap = entry_connection_new(CONN_TYPE_AP, AF_INET);
   dir_connection_t *dir = dir_connection_new(AF_INET);
@@ -4017,7 +3816,7 @@ test_entry_guard_establishment_directory(void *arg)
   UNMOCK(connection_or_connect);
   UNMOCK(node_get_by_nickname);
   guard_selection_free(gs);
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 /* Exercise circuit/request failure accounting after an established link, not
@@ -4025,7 +3824,7 @@ test_entry_guard_establishment_directory(void *arg)
 static void
 test_entry_guard_establishment_postopen_circuit(void *arg)
 {
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   (void)arg;
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
   circuit_guard_state_t *state = NULL;
@@ -4105,19 +3904,13 @@ test_entry_guard_establishment_postopen_circuit(void *arg)
   extend_info_free(ei);
   UNMOCK(connection_or_connect);
   guard_selection_free(gs);
-  establishment_test_cleanup(dispatcher);
-}
-
-static node_t *
-establishment_mutable_node(const char *digest)
-{
-  return (node_t *)bfn_mock_node_get_by_id(digest);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 static void
 test_entry_guard_establishment_postopen_directory(void *arg)
 {
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   (void)arg;
   guard_selection_t *gs = get_guard_selection_info();
   circuit_guard_state_t *state = NULL;
@@ -4125,7 +3918,7 @@ test_entry_guard_establishment_postopen_directory(void *arg)
   const node_t *node = NULL;
   get_options_mutable()->NumPrimaryGuards = 1;
   get_options_mutable()->PathBiasDropGuards = 0;
-  MOCK(node_get_mutable_by_id, establishment_mutable_node);
+  MOCK(node_get_mutable_by_id, guard_test_mutable_node);
   tt_int_op(entry_guard_pick_for_circuit(gs, GUARD_USAGE_DIRGUARD, NULL,
                                        &node, &state), OP_EQ, 0);
   entry_guard_t *g = entry_guard_handle_get(state->guard);
@@ -4188,7 +3981,7 @@ test_entry_guard_establishment_postopen_directory(void *arg)
   }
   UNMOCK(node_get_mutable_by_id);
   entry_guards_free_all();
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 /* Exhaust the real fallback chooser, then retry its down mirrors. A mirror
@@ -4197,7 +3990,7 @@ static void
 test_entry_guard_establishment_mirror_retry(void *arg)
 {
   (void)arg;
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   guard_selection_t *gs = get_guard_selection_info();
   circuit_guard_state_t *state = NULL;
   dir_connection_t *dir = NULL;
@@ -4209,8 +4002,8 @@ test_entry_guard_establishment_mirror_retry(void *arg)
   get_options_mutable()->NumPrimaryGuards = 1;
   control_event_bootstrap(BOOTSTRAP_STATUS_STARTING, 0);
   MOCK(tor_connect_socket, establishment_socket_failure);
-  MOCK(node_get_mutable_by_id, establishment_mutable_node);
-  MOCK(router_have_minimum_dir_info, mock_router_have_minimum_dir_info);
+  MOCK(node_get_mutable_by_id, guard_test_mutable_node);
+  MOCK(router_have_minimum_dir_info, dir_test_have_minimum_info);
   tt_int_op(entry_guard_pick_for_circuit(gs, GUARD_USAGE_DIRGUARD, NULL,
                                        &node, &state), OP_EQ, 0);
   entry_guard_t *g = entry_guard_handle_get(state->guard);
@@ -4308,7 +4101,7 @@ test_entry_guard_establishment_mirror_retry(void *arg)
   UNMOCK(node_get_mutable_by_id);
   UNMOCK(tor_connect_socket);
   entry_guards_free_all();
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 static int pt_retry_requests[2];
@@ -4342,7 +4135,7 @@ static void
 test_entry_guard_establishment_pt_registration(void *arg)
 {
   (void)arg;
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   managed_proxy_t *mp = NULL;
   circuit_guard_state_t *state = NULL;
   smartlist_t *names = smartlist_new();
@@ -4484,7 +4277,7 @@ test_entry_guard_establishment_pt_registration(void *arg)
   UNMOCK(tor_connect_socket);
   entry_guards_free_all();
   bridges_free_all();
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 static int establishment_tls_result, establishment_read_calls;
@@ -4532,7 +4325,7 @@ establishment_open_callback(channel_t *chan, int status)
 static void
 test_establishment_producer_cases(const int *modes, size_t n_modes)
 {
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
   circuit_guard_state_t *state = NULL;
   channel_t *chan = NULL;
@@ -4768,7 +4561,7 @@ test_establishment_producer_cases(const int *modes, size_t n_modes)
   UNMOCK(tor_tls_get_pending_bytes);
   UNMOCK(tor_tls_read);
   guard_selection_free(gs);
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
 
 /* Share setup/teardown while keeping the policy groups independently runnable.
@@ -4839,7 +4632,7 @@ static void
 test_entry_guard_establishment_socket_completion(void *arg)
 {
   (void)arg;
-  void *dispatcher = establishment_test_setup();
+  void *dispatcher = dir_test_setup_connections();
   guard_selection_t *gs = guard_selection_new("default", GS_TYPE_NORMAL);
   circuit_guard_state_t *state = NULL;
   channel_t *chan = NULL;
@@ -4979,12 +4772,8 @@ test_entry_guard_establishment_socket_completion(void *arg)
   channel_free_all();
   UNMOCK(connection_or_connect);
   guard_selection_free(gs);
-  establishment_test_cleanup(dispatcher);
+  dir_test_cleanup_connections(dispatcher);
 }
-
-static const struct testcase_setup_t big_fake_network = {
-  big_fake_network_setup, big_fake_network_cleanup
-};
 
 static const struct testcase_setup_t upgrade_circuits = {
   upgrade_circuits_setup, upgrade_circuits_cleanup
@@ -5001,11 +4790,11 @@ static const struct testcase_setup_t upgrade_circuits = {
 #define EN_TEST_FORK(name) EN_TEST_BASE(name, TT_FORK, NULL, NULL)
 
 #define BFN_TEST(name) \
-  EN_TEST_BASE(name, TT_FORK, &big_fake_network, NULL), \
+  EN_TEST_BASE(name, TT_FORK, &guard_test_network, NULL), \
   { #name "_reasonably_future", test_entry_guard_ ## name, TT_FORK, \
-    &big_fake_network, (void*)(REASONABLY_FUTURE) }, \
+    &guard_test_network, (void*)(REASONABLY_FUTURE) }, \
   { #name "_reasonably_past", test_entry_guard_ ## name, TT_FORK, \
-    &big_fake_network, (void*)(REASONABLY_PAST) }
+    &guard_test_network, (void*)(REASONABLY_PAST) }
 
 #define UPGRADE_TEST(name, arg) \
   EN_TEST_BASE(name, TT_FORK, &upgrade_circuits, arg), \
@@ -5033,24 +4822,24 @@ struct testcase_t entrynodes_tests[] = {
   EN_TEST_FORK(number_of_primaries),
 
   { "establishment_unguarded_join", test_entry_guard_establishment_directory,
-    TT_FORK, &big_fake_network, (void *)"unguarded" },
+    TT_FORK, &guard_test_network, (void *)"unguarded" },
   { "establishment_single_bridge", test_entry_guard_establishment_sync_cache,
-    TT_FORK, &big_fake_network, (void *)"single-bridge" },
+    TT_FORK, &guard_test_network, (void *)"single-bridge" },
   { "establishment_bridge_retry", test_entry_guard_establishment_bridge_retry,
-    TT_FORK, &big_fake_network, NULL },
+    TT_FORK, &guard_test_network, NULL },
   { "establishment_cached_bridge_retry",
     test_entry_guard_establishment_bridge_retry,
-    TT_FORK, &big_fake_network, (void *)"cached" },
+    TT_FORK, &guard_test_network, (void *)"cached" },
   { "establishment_bridge_retry_reset",
     test_entry_guard_establishment_bridge_retry_reset,
-    TT_FORK, &big_fake_network, NULL },
+    TT_FORK, &guard_test_network, NULL },
   { "establishment_bridge_retry_reset_shared_id",
     test_entry_guard_establishment_bridge_retry_reset,
-    TT_FORK, &big_fake_network, (void *)"known" },
+    TT_FORK, &guard_test_network, (void *)"known" },
   EN_TEST_BASE(establishment_socket_pending, TT_FORK,
-               &big_fake_network, NULL),
+               &guard_test_network, NULL),
   EN_TEST_BASE(establishment_socket_completion, TT_FORK,
-               &big_fake_network, NULL),
+               &guard_test_network, NULL),
   BFN_TEST(establishment_reporting),
   BFN_TEST(establishment_cancellation),
   BFN_TEST(establishment_exceptions),
@@ -5061,12 +4850,12 @@ struct testcase_t entrynodes_tests[] = {
   BFN_TEST(establishment_finalizer),
   BFN_TEST(establishment_failover),
   EN_TEST_BASE(establishment_pt_registration, TT_FORK,
-               &big_fake_network, NULL),
-  EN_TEST_BASE(establishment_mirror_retry, TT_FORK, &big_fake_network, NULL),
+               &guard_test_network, NULL),
+  EN_TEST_BASE(establishment_mirror_retry, TT_FORK, &guard_test_network, NULL),
   EN_TEST_BASE(establishment_postopen_circuit, TT_FORK,
-               &big_fake_network, NULL),
+               &guard_test_network, NULL),
   EN_TEST_BASE(establishment_postopen_directory, TT_FORK,
-               &big_fake_network, NULL),
+               &guard_test_network, NULL),
   BFN_TEST(choose_selection_initial),
   BFN_TEST(add_single_guard),
   BFN_TEST(node_filter),

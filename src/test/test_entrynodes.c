@@ -4866,6 +4866,20 @@ test_entry_guard_bridge_descriptor_wait(void *arg)
   tt_ptr_op(missing, OP_EQ, NULL);
   tt_i64_op(dl->next_attempt_at, OP_EQ, start + 10800);
 
+  /* Cached network information cannot compensate for having no usable
+   * bridge descriptor. A nonprimary descriptor restores readiness. */
+  node_t *working_node = (node_t *)node_get_by_id(
+      entry_guard_handle_get(working->guard_state->guard)->identity);
+  routerinfo_t *working_ri = working_node->ri;
+  working_node->ri = NULL;
+  missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 100, 100);
+  tt_assert(missing);
+  tt_assert(strstr(missing, "no usable bridge"));
+  tor_free(missing);
+  working_node->ri = working_ri;
+  missing = guard_selection_get_err_str_if_dir_info_missing(gs, 0, 100, 100);
+  tt_ptr_op(missing, OP_EQ, NULL);
+
  done:
   teardown_capture_of_logs();
   if (bridge_descriptor_dir) {

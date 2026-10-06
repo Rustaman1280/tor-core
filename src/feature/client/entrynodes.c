@@ -4379,6 +4379,24 @@ guard_selection_get_err_str_if_dir_info_missing(guard_selection_t *gs,
   if (!gs->primary_guards_up_to_date)
     entry_guards_update_primary(gs);
 
+  /* Expired primary grace lets other configured bridges proceed; it does
+   * not make circuits possible without any usable bridge descriptor. */
+  if (gs->type == GS_TYPE_BRIDGE) {
+    /* Directory/circuit selection can still discover newly configured
+     * bridges outside the current sample. Include them in readiness too. */
+    entry_guards_expand_sample(gs);
+    bool have_bridge = false;
+    SMARTLIST_FOREACH_BEGIN(gs->sampled_entry_guards, entry_guard_t *, guard) {
+      if (directory_guard_is_available(guard, 1)) {
+        have_bridge = true;
+        break;
+      }
+    } SMARTLIST_FOREACH_END(guard);
+    if (!have_bridge)
+      return tor_strdup("We have no usable bridge with a descriptor. "
+                        "We will keep trying to fetch bridge descriptors.");
+  }
+
   char *ret_str = NULL;
   int n_missing_descriptors = 0;
   int n_considered = 0;

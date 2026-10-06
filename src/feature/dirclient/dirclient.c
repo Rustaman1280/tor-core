@@ -501,11 +501,18 @@ directory_get_from_dirserver,(
     pds_flags |= PDS_EXCLUDE_CONSENSUS_COOLDOWN;
 
   circuit_guard_state_t *guard_state = NULL;
-  /* Select ordinary consensus guards once, before bootstrap's authority
-   * schedule. Only exhaustion permits fallbacks: cooldowns and pending
-   * attempts must not cause extra directory exposure. In particular, stale
-   * routerstatus entries for unreachable guards do not prevent recovery. */
+  /* Preserve bootstrap's explicit authority backstop even when stale
+   * routerstatuses leave directory guards eligible. If no authority is
+   * available, retain the bounded guard selection and its cooldowns. */
   if (!get_via_tor && !options->UseBridges &&
+      dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS &&
+      want_authority == DL_WANT_AUTHORITY &&
+      networkstatus_consensus_is_bootstrapping(approx_time()))
+    rs = router_pick_trusteddirserver(type, pds_flags);
+
+  /* Select ordinary consensus guards once. Only exhaustion permits generic
+   * fallbacks: cooldowns and pending attempts must not expand exposure. */
+  if (!rs && !get_via_tor && !options->UseBridges &&
       dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS &&
       should_use_directory_guards(options) &&
       !dirclient_fetches_from_authorities(options)) {

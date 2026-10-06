@@ -5165,8 +5165,8 @@ consensus_retry_no_live_consensus(time_t now, int flavor)
   return NULL;
 }
 
-/* Stale contact information is not a reason to permanently suppress
- * bootstrap recovery. Cooldowns and pending attempts still are. */
+/* Stale contact information must not suppress bootstrap's authority
+ * backstop. Cooldowns and pending attempts still defer ordinary requests. */
 static void
 test_entry_guard_consensus_exhausted(void *arg)
 {
@@ -5211,11 +5211,15 @@ test_entry_guard_consensus_exhausted(void *arg)
       DL_WANT_AUTHORITY);
   tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 2);
 
-  /* Recover a primary, and consume its turn. Even stale consensuses must
-   * not let either bootstrap schedule bypass an otherwise usable guard. */
+  /* Recover a primary. Explicit bootstrap authority requests still reach
+   * the authority, even before this guard enters cooldown. */
   entry_guard_t *primary = smartlist_get(gs->primary_entry_guards, 0);
   primary->is_reachable = GUARD_REACHABLE_YES;
   primary->is_usable_filtered_guard = 1;
+  directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+      ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+      DL_WANT_AUTHORITY);
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 3);
   tt_assert(guards_choose_consensus_guard(&state, NULL));
   entry_guard_note_directory_attempt(state, NULL, DIR_PURPOSE_FETCH_CONSENSUS);
   entry_guard_cancel(&state);
@@ -5227,7 +5231,7 @@ test_entry_guard_consensus_exhausted(void *arg)
         ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
         i ? DL_WANT_AUTHORITY : DL_WANT_ANY_DIRSERVER);
   }
-  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 2);
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 4);
 
   entry_guards_note_guard_failure(gs, primary);
   entry_guard_t *spare = NULL;
@@ -5250,7 +5254,7 @@ test_entry_guard_consensus_exhausted(void *arg)
         ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
         i ? DL_WANT_AUTHORITY : DL_WANT_ANY_DIRSERVER);
   }
-  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 2);
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 5);
  done:
   if (state)
     entry_guard_cancel(&state);

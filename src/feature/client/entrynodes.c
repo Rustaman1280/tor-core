@@ -1218,8 +1218,11 @@ entry_guards_expand_sample(guard_selection_t *gs)
 
     /* Did we run out of guards? */
     if (smartlist_len(eligible_guards) == 0) {
-      log_info(LD_GUARD, "Not expanding the guard sample any further; "
-               "just ran out of eligible guards");
+      /* Exhausting the configured bridge list is normal: bridge expansion
+       * deliberately includes every eligible configured bridge. */
+      log_fn(gs->type == GS_TYPE_BRIDGE ? LOG_DEBUG : LOG_INFO, LD_GUARD,
+             "Not expanding the guard sample any further; "
+             "just ran out of eligible guards");
       goto done;
     }
 

@@ -6174,6 +6174,52 @@ test_entry_guard_consensus_unused_primary(void *arg)
   monotime_disable_test_mocking();
 }
 
+/* Historical primary attempts must not expose a fresh spare after one
+ * failure. Slow failures must still eventually give that spare a turn. */
+static void
+test_entry_guard_consensus_retry_primary_order(void *arg)
+{
+  (void)arg;
+  or_options_t *options = get_options_mutable();
+  options->NumPrimaryGuards = 3;
+  options->NumDirectoryGuards = 3;
+  guard_selection_t *gs = get_guard_selection_info();
+  circuit_guard_state_t *state = NULL;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000000));
+  entry_guards_update_primary(gs);
+  for (int i = 0; i < 3; ++i) {
+    entry_guard_t *g = smartlist_get(gs->primary_entry_guards, i);
+    g->next_consensus_attempt_msec = 100 + i;
+  }
+  for (int i = 0; i < 4; ++i) {
+    /* Every prior cooldown has expired by the next selection. */
+    monotime_coarse_set_mock_time_nsec((1000 + 700 * (uint64_t)i) *
+                                       UINT64_C(1000000000));
+    tt_assert(guards_choose_consensus_guard(&state, NULL));
+    entry_guard_t *g = entry_guard_handle_get(state->guard);
+    if (i < 3)
+      tt_ptr_op(g, OP_EQ, smartlist_get(gs->primary_entry_guards, i));
+    else
+      tt_assert(!g->is_primary);
+    entry_guard_note_directory_attempt(state, NULL,
+                                       DIR_PURPOSE_FETCH_CONSENSUS);
+    entry_guard_cancel(&state);
+  }
+  entry_guards_note_consensus_success();
+  entry_guard_t *spare = entry_guard_handle_get(gs->consensus_spare);
+  tt_assert(entry_guard_consensus_is_in_cooldown(spare->identity));
+  SMARTLIST_FOREACH(gs->sampled_entry_guards, entry_guard_t *, g,
+                   tt_assert(!g->consensus_attempted_in_retry));
+  tt_assert(guards_choose_consensus_guard(&state, NULL));
+  tt_ptr_op(entry_guard_handle_get(state->guard), OP_EQ,
+            smartlist_get(gs->primary_entry_guards, 0));
+ done:
+  if (state)
+    entry_guard_cancel(&state);
+  monotime_disable_test_mocking();
+}
+
 static const struct testcase_setup_t upgrade_circuits = {
   upgrade_circuits_setup, upgrade_circuits_cleanup
 };
@@ -6204,6 +6250,8 @@ static const struct testcase_setup_t upgrade_circuits = {
 #endif /* !defined(COCCI) */
 
 struct testcase_t entrynodes_tests[] = {
+  EN_TEST_BASE(consensus_retry_primary_order, TT_FORK,
+               &guard_test_network, NULL),
   EN_TEST_BASE(consensus_unused_primary, TT_FORK, &guard_test_network, NULL),
   EN_TEST_BASE(bridge_descriptor_unstarted, TT_FORK,
                &guard_test_network, NULL),

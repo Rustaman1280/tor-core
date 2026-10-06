@@ -4037,7 +4037,10 @@ directory_guard_candidates(guard_selection_t *gs)
 void
 entry_guards_note_consensus_success(void)
 {
-  get_guard_selection_info()->consensus_retry_in_progress = false;
+  guard_selection_t *gs = get_guard_selection_info();
+  gs->consensus_retry_in_progress = false;
+  SMARTLIST_FOREACH(gs->sampled_entry_guards, entry_guard_t *, guard,
+                   guard->consensus_attempted_in_retry = false);
 }
 
 /** Apply the same deadline when a sampled guard appears in the bootstrap
@@ -4087,8 +4090,17 @@ consensus_guard_select(const smartlist_t *candidates, uint64_t now,
       pending = true;
       continue;
     }
-    if (!chosen || guard->next_consensus_attempt_msec <
-                   chosen->next_consensus_attempt_msec)
+    /* Give ordinary primaries one turn in this retry episode before the
+     * spare, regardless of historical attempt timestamps. Once tried, use
+     * age so slow requests cannot starve the spare by outlasting cooldown. */
+    const bool preferred = guard->in_selection->type != GS_TYPE_BRIDGE &&
+      guard->is_primary && !guard->consensus_attempted_in_retry;
+    const bool chosen_preferred = chosen &&
+      chosen->in_selection->type != GS_TYPE_BRIDGE && chosen->is_primary &&
+      !chosen->consensus_attempted_in_retry;
+    if (!chosen || preferred > chosen_preferred ||
+        (preferred == chosen_preferred && guard->next_consensus_attempt_msec <
+                                         chosen->next_consensus_attempt_msec))
       chosen = guard;
   } SMARTLIST_FOREACH_END(guard);
   if (selection) {
@@ -4108,9 +4120,9 @@ consensus_guard_select(const smartlist_t *candidates, uint64_t now,
 
 /** Choose within a bounded directory set before applying cooldowns.
  * Ordinary clients allow one sampled alternative; bridges allow all
- * eligible members of their existing sample. During retries use attempt age
- * across that set, so long requests cannot restore primary preference before
- * alternatives get a turn.
+ * eligible members of their existing sample. Ordinary primaries get one turn
+ * per retry episode before the spare; otherwise use attempt age, so long
+ * requests cannot restore primary preference before alternatives get a turn.
  * A successful consensus restores primary preference without clearing any
  * attempt deadlines. Selection itself never consumes an attempt. */
 const node_t *
@@ -4231,6 +4243,7 @@ entry_guard_note_directory_attempt(circuit_guard_state_t *state,
   if (dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS) {
     if (guard) {
       guard->in_selection->consensus_retry_in_progress = true;
+      guard->consensus_attempted_in_retry = true;
       uint64_t interval_msec =
         (uint64_t)get_options()->TestingConsensusGuardAttemptInterval * 1000;
       /* With a single configured bridge there is no alternate to rotate to.

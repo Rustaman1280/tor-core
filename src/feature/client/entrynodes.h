@@ -162,6 +162,8 @@ struct entry_guard_t {
   /** Earliest next consensus attempt, in coarse monotonic milliseconds.
    * Zero means never attempted. Shared by consensus flavors, not persisted. */
   uint64_t next_consensus_attempt_msec;
+  /** Tried since the last accepted consensus; independent of cooldown. */
+  bool consensus_attempted_in_retry;
   /** Launch ordering for bridge certificate, microdescriptor, server
    * descriptor and extrainfo requests. Independent of traffic reachability. */
   uint64_t last_bridge_dir_attempt[BRIDGE_DIR_DOCUMENT_COUNT];

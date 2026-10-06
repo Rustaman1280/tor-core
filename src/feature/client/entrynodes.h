@@ -376,7 +376,7 @@ const node_t *guards_choose_guard(const origin_circuit_t *circ,
 void entry_guards_note_consensus_success(void);
 bool entry_guard_consensus_is_in_cooldown(const char *identity);
 void entry_guard_note_directory_attempt(circuit_guard_state_t *state,
-                                        const char *bridge_identity,
+                                        const char *directory_identity,
                                         uint8_t dir_purpose);
 /** Why consensus guard selection succeeded or must wait/fall back. */
 typedef enum {

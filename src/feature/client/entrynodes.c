@@ -4234,15 +4234,21 @@ bridge_dir_attempt_index(uint8_t purpose)
 }
 
 /** Record a committed directory launch, including synchronous failures.
- * Hinted bridge requests have no selection state: account for them by their
- * configured bridge identity without creating state or confirming a guard.
+ * Hinted bridge requests and bootstrap fallbacks have no selection state:
+ * account for an existing sampled identity without creating state or
+ * confirming a guard.
  * An expired handle must not redirect attribution to a different guard. */
 void
 entry_guard_note_directory_attempt(circuit_guard_state_t *state,
-                                   const char *bridge_identity,
+                                   const char *directory_identity,
                                    uint8_t dir_purpose)
 {
   entry_guard_t *guard = state ? entry_guard_handle_get(state->guard) : NULL;
+  if (!state && directory_identity &&
+      (dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS ||
+       get_options()->UseBridges))
+    guard = get_sampled_guard_with_id(get_guard_selection_info(),
+                                     (const uint8_t *)directory_identity);
   if (dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS) {
     if (guard) {
       guard->in_selection->consensus_retry_in_progress = true;
@@ -4271,10 +4277,6 @@ entry_guard_note_directory_attempt(circuit_guard_state_t *state,
   const int idx = bridge_dir_attempt_index(dir_purpose);
   if (idx < 0)
     return;
-  if (!state && bridge_identity && get_options()->UseBridges) {
-    guard = get_sampled_guard_with_id(get_guard_selection_info(),
-                                      (const uint8_t *)bridge_identity);
-  }
   if (guard && guard->in_selection->type == GS_TYPE_BRIDGE)
     guard->last_bridge_dir_attempt[idx] = ++attempt_serial;
 }

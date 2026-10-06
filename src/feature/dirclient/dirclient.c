@@ -1368,7 +1368,10 @@ directory_initiate_request(directory_request_t *request)
       node_get_by_id(identity) : NULL;
     request->bridge_dir_request = node && node_is_a_configured_bridge(node);
     entry_guard_note_directory_attempt(request->guard_state,
-        request->bridge_dir_request ? identity : NULL, request->dir_purpose);
+        (request->bridge_dir_request ||
+         request->dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS) ?
+          identity : NULL,
+        request->dir_purpose);
   }
   directory_initiate_request_impl(request);
 }

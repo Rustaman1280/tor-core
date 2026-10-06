@@ -6234,6 +6234,71 @@ test_entry_guard_consensus_retry_primary_order(void *arg)
   monotime_disable_test_mocking();
 }
 
+/* A sampled guard reached through the fallback list has no guard state,
+ * but each launch must still start its shared consensus cooldown. */
+static void
+test_entry_guard_consensus_fallback_launch(void *arg)
+{
+  (void)arg;
+  void *dispatcher = dir_test_setup_connections();
+  or_options_t *options = get_options_mutable();
+  options->UseEntryGuards = 1;
+  guard_selection_t *gs = get_guard_selection_info();
+  entry_guards_update_primary(gs);
+  entry_guard_t *guard = smartlist_get(gs->primary_entry_guards, 0);
+  const int n_sampled = smartlist_len(gs->sampled_entry_guards);
+  SMARTLIST_FOREACH_BEGIN(gs->sampled_entry_guards, entry_guard_t *, g) {
+    g->last_tried_to_connect = approx_time();
+    entry_guards_note_guard_failure(gs, g);
+  } SMARTLIST_FOREACH_END(g);
+  MOCK(networkstatus_get_reasonably_live_consensus,
+       consensus_retry_no_live_consensus);
+  MOCK(directory_initiate_request_impl, consensus_bootstrap_request);
+  consensus_bootstrap_guards = smartlist_new();
+  consensus_bootstrap_mirrors = 0;
+  monotime_enable_test_mocking();
+  monotime_coarse_set_mock_time_nsec(UINT64_C(1000000000));
+  clear_dir_servers();
+  tor_addr_t addr;
+  tor_addr_parse(&addr, "192.0.2.1");
+  dir_server_add(fallback_dir_server_new(&addr, 80, 9001, NULL,
+                                        guard->identity, 1));
+  const int flags = PDS_RETRY_IF_NO_SERVERS |
+                    PDS_EXCLUDE_CONSENSUS_COOLDOWN;
+  for (unsigned i = 0; i < 2; ++i) {
+    /* Keep OR failures recent while letting the consensus deadline expire. */
+    monotime_coarse_set_mock_time_nsec((1 + 600 * (uint64_t)i) *
+                                       UINT64_C(1000000000));
+    tt_assert(router_pick_fallback_dirserver(V3_DIRINFO, flags));
+    tt_int_op(directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+        ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+        DL_WANT_ANY_DIRSERVER), OP_EQ, DIR_REQUEST_ATTEMPTED);
+    tt_int_op(consensus_bootstrap_mirrors, OP_EQ, i + 1);
+    tt_int_op(smartlist_len(consensus_bootstrap_guards), OP_EQ, 0);
+    tt_assert(entry_guard_consensus_is_in_cooldown(guard->identity));
+    tt_ptr_op(router_pick_fallback_dirserver(V3_DIRINFO, flags), OP_EQ, NULL);
+    tt_int_op(guard->is_reachable, OP_EQ, GUARD_REACHABLE_NO);
+    tt_int_op(guard->confirmed_idx, OP_EQ, -1);
+    tt_int_op(smartlist_len(gs->sampled_entry_guards), OP_EQ, n_sampled);
+  }
+  /* An unrelated fallback remains available without entering the sample. */
+  dir_server_add(fallback_dir_server_new(&addr, 80, 9001, NULL,
+                                        "test fallback id!!!!", 1));
+  tt_int_op(directory_get_from_dirserver(DIR_PURPOSE_FETCH_CONSENSUS,
+      ROUTER_PURPOSE_GENERAL, "microdesc", PDS_RETRY_IF_NO_SERVERS,
+      DL_WANT_ANY_DIRSERVER), OP_EQ, DIR_REQUEST_ATTEMPTED);
+  tt_int_op(consensus_bootstrap_mirrors, OP_EQ, 3);
+  tt_int_op(smartlist_len(gs->sampled_entry_guards), OP_EQ, n_sampled);
+ done:
+  UNMOCK(directory_initiate_request_impl);
+  UNMOCK(networkstatus_get_reasonably_live_consensus);
+  smartlist_free(consensus_bootstrap_guards);
+  clear_dir_servers();
+  entry_guards_free_all();
+  monotime_disable_test_mocking();
+  dir_test_cleanup_connections(dispatcher);
+}
+
 static const struct testcase_setup_t upgrade_circuits = {
   upgrade_circuits_setup, upgrade_circuits_cleanup
 };
@@ -6264,6 +6329,7 @@ static const struct testcase_setup_t upgrade_circuits = {
 #endif /* !defined(COCCI) */
 
 struct testcase_t entrynodes_tests[] = {
+  EN_TEST_BASE(consensus_fallback_launch, TT_FORK, &guard_test_network, NULL),
   EN_TEST_BASE(consensus_retry_primary_order, TT_FORK,
                &guard_test_network, NULL),
   EN_TEST_BASE(consensus_unused_primary, TT_FORK, &guard_test_network, NULL),

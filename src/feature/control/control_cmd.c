@@ -917,6 +917,24 @@ handle_control_setcircuitpurpose(control_connection_t *conn,
     }
   }
 
+  /* A conflux leg (linked or pending) is owned by the conflux subsystem,
+   * and changing its purpose while leaving the conflux objects attached
+   * will set ourselves up for surprise asserts. If you need to
+   * setcircuitpurpose from a conflux-related circuit, let us know the
+   * use case and somebody will need to handle it better. Until then, we
+   * just disallow it.
+   *
+   * Note that you can't setcircuitpurpose *to* a conflux circuit here,
+   * since the only available purposes are 'general' and 'controller', i.e.
+   * nobody has yet implemented support for moving to a conflux purpose.
+   *
+   * Use the same checks as in circuit_describe_status_for_controller(). */
+  if (TO_CIRCUIT(circ)->conflux || TO_CIRCUIT(circ)->conflux_pending_nonce) {
+    control_write_endreply(conn, 552,
+                           "Cannot change the purpose of a conflux circuit");
+    goto done;
+  }
+
   circuit_change_purpose(TO_CIRCUIT(circ), new_purpose);
   send_control_done(conn);
 

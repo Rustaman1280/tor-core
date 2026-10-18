@@ -1,0 +1,7 @@
+  o Minor bugfixes (conflux, control port):
+    - Refuse SETCIRCUITPURPOSE on a conflux circuit (linked or pending).
+      Re-purposing the last leg of a linked set left the conflux
+      object attached to a non-conflux circuit and triggered an abort in
+      linked_circuit_free() when that circuit was eventually freed. Fixes
+      bug 41451; bugfix on 0.4.8.1-alpha.
+

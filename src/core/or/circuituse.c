@@ -59,6 +59,7 @@
 #include "feature/nodelist/nodelist.h"
 #include "feature/nodelist/routerlist.h"
 #include "feature/relay/routermode.h"
+#include "feature/relay/routerkeys.h"
 #include "feature/relay/selftest.h"
 #include "feature/stats/predict_ports.h"
 #include "lib/crypt_ops/crypto_util.h"
@@ -1771,6 +1772,12 @@ circuit_enough_testing_circs(void)
 static void
 circuit_testing_opened(origin_circuit_t *circ)
 {
+  /* If the reachability test hasn't succeeded, relaunch it again. */
+  if (CIRCUIT_IS_SELFTEST(circ) && !selftest_has_succeeded(circ)) {
+    selftest_launch(circ);
+    return;
+  }
+
   if (have_performed_bandwidth_test ||
       !router_orport_seems_reachable(get_options(), AF_INET)) {
     /* either we've already done everything we want with testing circuits,

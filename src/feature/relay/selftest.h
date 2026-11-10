@@ -40,6 +40,8 @@ void router_orport_found_reachable(int family);
 
 void router_reset_reachability(void);
 
+bool selftest_has_succeeded(const struct origin_circuit_t *circ);
+
 #else /* !defined(HAVE_MODULE_RELAY) */
 
 #define router_all_orports_seem_reachable(opts)     \
@@ -76,6 +78,9 @@ inform_testing_reachability(const tor_addr_t *addr, uint16_t port)
 
 #define router_reset_reachability() \
   STMT_NIL
+
+#define selftest_has_succeeded(circ) \
+  ((void)(circ), true)
 
 #endif /* defined(HAVE_MODULE_RELAY) */
 

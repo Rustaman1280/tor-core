@@ -20,9 +20,11 @@
 #include "core/mainloop/mainloop.h"
 #include "core/mainloop/netstatus.h"
 
+#include "core/or/channel.h"
 #include "core/or/circuitbuild.h"
 #include "core/or/circuitlist.h"
 #include "core/or/circuituse.h"
+#include "core/or/cpath_build_state_st.h"
 #include "core/or/crypt_path_st.h"
 #include "core/or/extendinfo.h"
 #include "core/or/extend_info_st.h"
@@ -37,6 +39,7 @@
 #include "feature/dircommon/directory.h"
 
 #include "feature/nodelist/authority_cert_st.h"
+#include "feature/nodelist/describe.h"
 #include "feature/nodelist/routerinfo.h"
 #include "feature/nodelist/routerinfo_st.h"
 #include "feature/nodelist/routerlist.h" // but...
@@ -45,11 +48,19 @@
 
 #include "feature/relay/relay_periodic.h"
 #include "feature/relay/router.h"
+#include "feature/relay/routerkeys.h"
 #include "feature/relay/selftest.h"
 
 static bool have_orport_for_family(int family);
 static void inform_testing_reachability(const tor_addr_t *addr,
                                         uint16_t port);
+
+/** How many times in a row do we launch a new reachability test before we
+ * close all channels to the intermediary relay and restart the tries. */
+#define SELFTEST_RETRIES_BEFORE_CHAN_CLOSE 3
+/** How many times in total do we retry until we give up and let the mainloop
+ * timer come back for the self reachability testing. */
+#define SELFTEST_RETRIES_MAX 8
 
 /** Whether we can reach our IPv4 ORPort from the outside. */
 static bool can_reach_or_port_ipv4 = false;
@@ -63,6 +74,10 @@ static bool have_informed_testing_or_port_ipv4 = false;
  * ORPort? */
 static bool have_informed_testing_or_port_ipv6 = false;
 
+/** Number of reachability tests in a row that came back over a connection
+ * that we opened. */
+static unsigned n_selftest_retries = 0;
+
 /** Forget what we have learned about our reachability status. */
 void
 router_reset_reachability(void)
@@ -70,6 +85,7 @@ router_reset_reachability(void)
   can_reach_or_port_ipv4 = can_reach_or_port_ipv6 = false;
   have_informed_testing_or_port_ipv4 =
     have_informed_testing_or_port_ipv6 = false;
+  n_selftest_retries = 0;
 }
 
 /** Return 1 if we won't do reachability checks, because:
@@ -224,6 +240,75 @@ extend_info_from_router(const routerinfo_t *r, int family)
   return info;
 }
 
+/** Return the family of the chosen exit of the given self test circuit. */
+static inline int
+selftest_circuit_family(const origin_circuit_t *circ)
+{
+  const extend_info_t *ei = circ->build_state->chosen_exit;
+  return extend_info_get_orport(ei, AF_INET) ? AF_INET : AF_INET6;
+}
+
+/** The self-testing circuit circ has just opened. Return true iff we
+ * now believe that the ORPort it was for is reachable.
+ *
+ * Only call this on a self-testing circuit. The macro CIRCUIT_IS_SELFTEST()
+ * should be used before caling this. */
+bool
+selftest_has_succeeded(const origin_circuit_t *circ)
+{
+  return router_orport_seems_reachable(get_options(),
+                                       selftest_circuit_family(circ));
+}
+
+/** Close the given circuit because it failed to prove reachability.
+ *
+ * This function does extra steps as in counts the number of retries
+ * (SELFTEST_RETRIES_BEFORE_CHAN_CLOSE). Above a certain threshold, any channel
+ * to the relay just before the last one (us) is closed. This is to avoid the
+ * problem where the reachability test comes back on that very channel for
+ * which we might be the initiator of. In that case,
+ *
+ * After a total maximum number of retries (SELFTEST_RETRIES_MAX), simply wait
+ * for the next reachability main loop timer run.
+ *
+ * Return true indicating the caller that a new self test can be launched.
+ * Else, false is returned indicating to not try again. */
+static bool
+selftest_close_failed_circuit(origin_circuit_t *circ)
+{
+  /* Close the circuit, it failed to prove reachability. */
+  circuit_mark_for_close(TO_CIRCUIT(circ), END_CIRC_AT_ORIGIN);
+
+  ++n_selftest_retries;
+  if (n_selftest_retries > SELFTEST_RETRIES_BEFORE_CHAN_CLOSE) {
+    const crypt_path_t *last_hop = circ->cpath->prev;
+    const crypt_path_t *prev_hop = last_hop->prev;
+    /* Extra safety. By turning on ExtendByEd15519Id to 1 by default, this
+     * should never be zero. But they, who knows, the maze is powerful. */
+    if (BUG(!ed25519_public_key_is_zero(
+                            &prev_hop->extend_info->ed_identity))) {
+      int n_closed =
+        channel_mark_outgoing_for_close(&prev_hop->extend_info->ed_identity);
+      log_debug(LD_CIRC, "Closed %d channel(s) that we opened to %s, "
+               "which happen to be in the reachability test path.",
+               n_closed, extend_info_describe(prev_hop->extend_info));
+    }
+  }
+
+  /* Lets not do this through eternity. */
+  if (n_selftest_retries > SELFTEST_RETRIES_MAX) {
+    log_notice(LD_CIRC, "%u reachability tests in a row came back over a "
+               "connection that we opened. Waiting for the next regular "
+               "reachability check.", n_selftest_retries);
+    n_selftest_retries = 0;
+    return false;
+  }
+
+  log_info(LD_CIRC, "Our ORPort reachability test came back over a "
+           "connection that we opened. It tells us nothing. Testing again.");
+  return true;
+}
+
 /** Launch a self-testing circuit to one of our ORPorts, using an address from
  * <b>family</b> (if available). The circuit can be used to test reachability
  * or bandwidth. <b>me</b> is our own routerinfo.
@@ -276,13 +361,14 @@ router_do_orport_reachability_checks(const routerinfo_t *me,
  * For ORPort, we simply try making a circuit that ends at ourselves.  Success
  * is noticed in onionskin_answer().
  *
- * If <b>circ</b> is not NULL, it is the self-testing circuit that made us
- * launch the test again. It is unused for now.
- */
+ * If <b>circ</b> is not NULL, it is a self-testing circuit that has opened
+ * without succeeding. */
 void
 selftest_launch(origin_circuit_t *circ)
 {
-  (void)circ;
+  if (circ && !selftest_close_failed_circuit(circ)) {
+    return;
+  }
 
   const routerinfo_t *me = router_get_my_routerinfo();
   const or_options_t *options = get_options();
@@ -368,6 +454,8 @@ router_orport_found_reachable(int family)
   const or_options_t *options = get_options();
   const char *reachable_reason = "ORPort found reachable";
   bool *can_reach_ptr;
+
+  n_selftest_retries = 0;
   if (family == AF_INET) {
     can_reach_ptr = &can_reach_or_port_ipv4;
   } else if (family == AF_INET6) {

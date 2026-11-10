@@ -1151,7 +1151,7 @@ circuit_build_no_more_hops(origin_circuit_t *circ)
     clear_broken_connection_map(1);
     if (server_mode(options) &&
         !router_all_orports_seem_reachable(options)) {
-      router_do_reachability_checks();
+      selftest_launch(NULL);
     }
   }
 
@@ -1499,7 +1499,7 @@ circuit_truncated(origin_circuit_t *circ, int reason)
  *     (CIRCUIT_PURPOSE_S_ESTABLISH_INTRO).
  *
  *   - We are a router testing its own reachabiity
- *     (CIRCUIT_PURPOSE_TESTING, via router_do_reachability_checks())
+ *     (CIRCUIT_PURPOSE_TESTING, via selftest_launch())
  *
  * onion_pick_cpath_exit() bypasses us (by not calling
  * new_route_len()) in the one-hop tunnel case, so we don't need to

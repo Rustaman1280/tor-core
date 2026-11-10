@@ -231,7 +231,7 @@ extend_info_from_router(const routerinfo_t *r, int family)
  * Logs an info-level status message. If <b>orport_reachable</b> is false,
  * call it a reachability circuit. Otherwise, call it a bandwidth circuit.
  *
- * See router_do_reachability_checks() for details. */
+ * See selftest_launch() for details. */
 static void
 router_do_orport_reachability_checks(const routerinfo_t *me,
                                      int family,
@@ -275,10 +275,15 @@ router_do_orport_reachability_checks(const routerinfo_t *me,
  *
  * For ORPort, we simply try making a circuit that ends at ourselves.  Success
  * is noticed in onionskin_answer().
+ *
+ * If <b>circ</b> is not NULL, it is the self-testing circuit that made us
+ * launch the test again. It is unused for now.
  */
 void
-router_do_reachability_checks(void)
+selftest_launch(origin_circuit_t *circ)
 {
+  (void)circ;
+
   const routerinfo_t *me = router_get_my_routerinfo();
   const or_options_t *options = get_options();
   int orport_reachable_v4 =

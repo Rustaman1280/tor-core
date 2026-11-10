@@ -1783,7 +1783,7 @@ circuit_testing_opened(origin_circuit_t *circ)
     router_perform_bandwidth_test(NUM_PARALLEL_TESTING_CIRCS, time(NULL));
     have_performed_bandwidth_test = 1;
   } else {
-    router_do_reachability_checks();
+    selftest_launch(NULL);
   }
 }
 

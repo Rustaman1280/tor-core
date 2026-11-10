@@ -12,6 +12,8 @@
 #ifndef TOR_SELFTEST_H
 #define TOR_SELFTEST_H
 
+struct origin_circuit_t;
+
 #ifdef HAVE_MODULE_RELAY
 
 struct or_options_t;
@@ -21,7 +23,7 @@ int router_orport_seems_reachable(
                                          const struct or_options_t *options,
                                          int family);
 
-void router_do_reachability_checks(void);
+void selftest_launch(struct origin_circuit_t *circ);
 void router_perform_bandwidth_test(int num_circs, time_t now);
 
 void router_orport_found_reachable(int family);
@@ -38,8 +40,9 @@ void router_reset_reachability(void);
   ((void)(opts), 0)
 
 static inline void
-router_do_reachability_checks(void)
+selftest_launch(struct origin_circuit_t *circ)
 {
+  (void)circ;
   tor_assert_nonfatal_unreached();
 }
 static inline void

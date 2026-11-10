@@ -14,6 +14,16 @@
 
 struct origin_circuit_t;
 
+/** True iff the origin circuit <b>circ</b> is a self-testing circuit: a
+ * testing circuit whose last hop is ourselves, matched by Ed25519 identity.
+ *
+ * Not every testing circuit is one: a relay that doesn't know its address
+ * builds a testing circuit to a directory authority to learn it. */
+#define CIRCUIT_IS_SELFTEST(circ)                                   \
+  ((circ)->base_.purpose == CIRCUIT_PURPOSE_TESTING &&              \
+   router_ed25519_id_is_me(                                         \
+     &(circ)->build_state->chosen_exit->ed_identity))
+
 #ifdef HAVE_MODULE_RELAY
 
 struct or_options_t;

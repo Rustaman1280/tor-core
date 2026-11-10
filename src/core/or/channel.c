@@ -1179,6 +1179,37 @@ channel_mark_for_close(channel_t *chan)
 }
 
 /**
+ * Mark for close the outgoing channel (initiated by us) corresponding to the
+ * given ed_id key.
+ *
+ * Return the number of channels marked.
+ */
+int
+channel_mark_outgoing_for_close(const ed25519_public_key_t *ed_id)
+{
+  int n_marked = 0;
+
+  tor_assert(ed_id);
+
+  if (!all_channels) {
+    goto end;
+  }
+
+  SMARTLIST_FOREACH_BEGIN(all_channels, channel_t *, chan) {
+    if (CHANNEL_CONDEMNED(chan) || !channel_is_outgoing(chan)) {
+      continue;
+    }
+    if (ed25519_pubkey_eq(&chan->ed25519_identity, ed_id)) {
+      channel_mark_for_close(chan);
+      ++n_marked;
+    }
+  } SMARTLIST_FOREACH_END(chan);
+
+ end:
+  return n_marked;
+}
+
+/**
  * Mark a channel listener for closure.
  *
  * This function tries to close a channel_listener_t; it will go into the

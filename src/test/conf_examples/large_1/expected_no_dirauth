@@ -68,7 +68,6 @@ ExitPolicyRejectPrivate 0
 ExitPortStatistics 1
 ExitRelay 1
 ExtendAllowPrivateAddresses 1
-ExtendByEd25519ID 1
 ExtORPortCookieAuthFile /foobar
 ExtORPort 99
 FascistFirewall 1

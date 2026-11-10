@@ -71,7 +71,6 @@ ExitPolicyRejectPrivate 0
 ExitPortStatistics 1
 ExitRelay 1
 ExtendAllowPrivateAddresses 1
-ExtendByEd25519ID 1
 ExtORPort 99
 ExtORPortCookieAuthFile /foobar
 ExtraInfoStatistics 1

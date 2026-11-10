@@ -40,12 +40,10 @@
 
 #include "core/or/or.h"
 
-#include "app/config/config.h"
 #include "core/crypto/onion_crypto.h"
 #include "core/crypto/onion_fast.h"
 #include "core/crypto/onion_ntor.h"
 #include "core/or/onion.h"
-#include "feature/nodelist/networkstatus.h"
 
 #include "core/or/cell_st.h"
 
@@ -532,21 +530,6 @@ created_cell_format(cell_t *cell_out, const created_cell_t *cell_in)
   return 0;
 }
 
-/** Return true iff we are configured (by torrc or by the networkstatus
- * parameters) to use Ed25519 identities in our Extend2 cells. */
-static int
-should_include_ed25519_id_extend_cells(const networkstatus_t *ns,
-                                       const or_options_t *options)
-{
-  if (options->ExtendByEd25519ID != -1)
-    return options->ExtendByEd25519ID; /* The user has an opinion. */
-
-  return (int) networkstatus_get_param(ns, "ExtendByEd25519ID",
-                                       0 /* default */,
-                                       0 /* min */,
-                                       1 /*max*/);
-}
-
 /** Format the EXTEND{,2} cell in <b>cell_in</b>, storing its relay payload in
  * <b>payload_out</b>, the number of bytes used in *<b>len_out</b>, and the
  * relay command in *<b>command_out</b>. The <b>payload_out</b> must have
@@ -592,9 +575,8 @@ extend_cell_format(uint8_t *command_out, uint16_t *len_out,
         ls->ls_len = DIGEST_LEN;
         memcpy(ls->un_legacy_id, cell_in->node_id, DIGEST_LEN);
       }
-      if (should_include_ed25519_id_extend_cells(NULL, get_options()) &&
-          !ed25519_public_key_is_zero(&cell_in->ed_pubkey)) {
-        /* Then, maybe, the ed25519 id! */
+      if (!ed25519_public_key_is_zero(&cell_in->ed_pubkey)) {
+        /* Then the ed25519 id, if we know it. */
         ++n_specifiers;
         ls = link_specifier_new();
         extend2_cell_body_add_ls(cell, ls);

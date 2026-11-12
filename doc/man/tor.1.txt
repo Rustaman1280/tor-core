@@ -1753,6 +1753,14 @@ The following options are useful only for clients (that is, if
     selection. If it's set to 'auto', clients will do what the
     UseGuardFraction consensus parameter tells them to do. (Default: auto)
 
+[[UseLZMA]] **UseLZMA** **0**|**1**::
+    If this option is set to 0, Tor behaves as if it had been built without
+    liblzma support: it will not offer, accept, or generate LZMA-compressed
+    ("x-tor-lzma") directory documents, and will use zlib, zstd, or gzip
+    instead.  This is useful on low-memory systems, since each LZMA encoder
+    state can use tens of megabytes of RAM, and a busy directory cache can
+    hold many of them at once.  (Default: 1)
+
 //Out of order because it logically belongs after the UseEntryGuards option
 [[GuardLifetime]] **GuardLifetime**  __N__ **days**|**weeks**|**months**::
     If UseEntryGuards is set, minimum time to keep a guard on our guard list

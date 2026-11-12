@@ -697,6 +697,7 @@ static const config_var_t option_vars_[] = {
   V(UseGuardFraction,            AUTOBOOL, "auto"),
   V(VanguardsLiteEnabled,        AUTOBOOL, "auto"),
   V(UseMicrodescriptors,         AUTOBOOL, "auto"),
+  V(UseLZMA,                     BOOL,     "1"),
   OBSOLETE("UseNTorHandshake"),
   VAR("__AlwaysCongestionControl",  BOOL, AlwaysCongestionControl, "0"),
   VAR("__SbwsExit",  BOOL, SbwsExit, "0"),
@@ -2122,6 +2123,14 @@ options_act,(const or_options_t *old_options))
   {
     int warning_severity = options->ProtocolWarnings ? LOG_WARN : LOG_INFO;
     set_protocol_warning_severity_level(warning_severity);
+  }
+
+  /* Enable or disable LZMA directory compression, as configured.  Each LZMA
+   * encoder state uses tens of megabytes of RAM, so operators on
+   * low-memory systems may want to turn this off. */
+  tor_compress_set_lzma_enabled(options->UseLZMA);
+  if (!options->UseLZMA) {
+    log_info(LD_CONFIG, "LZMA compression disabled by UseLZMA=0.");
   }
 
   if (consider_adding_dir_servers(options, old_options) < 0) {

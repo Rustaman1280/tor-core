@@ -40,6 +40,21 @@
 /** Total number of bytes allocated for compression state overhead. */
 static atomic_counter_t total_compress_allocation;
 
+/** True if we are allowed to use the LZMA compression method at runtime.
+ * Controlled by the UseLZMA configuration option; when false, LZMA is
+ * treated as if it were not supported at build time.  Each LZMA encoder
+ * state uses tens of megabytes of RAM, so disabling LZMA can greatly reduce
+ * our memory usage. */
+static int lzma_enabled = 1;
+
+/** Enable or disable the LZMA compression method at runtime; see
+ * tor_compress_supports_method(). */
+void
+tor_compress_set_lzma_enabled(int enabled)
+{
+  lzma_enabled = enabled != 0;
+}
+
 /** @{ */
 /* These macros define the maximum allowable compression factor.  Anything of
  * size greater than CHECK_FOR_COMPRESSION_BOMB_AFTER is not allowed to
@@ -338,7 +353,7 @@ tor_compress_supports_method(compress_method_t method)
     case ZLIB_METHOD:
       return tor_zlib_method_supported();
     case LZMA_METHOD:
-      return tor_lzma_method_supported();
+      return lzma_enabled && tor_lzma_method_supported();
     case ZSTD_METHOD:
       return tor_zstd_method_supported();
     case NO_METHOD:
@@ -358,13 +373,16 @@ unsigned
 tor_compress_get_supported_method_bitmask(void)
 {
   static unsigned supported = 0;
-  if (supported == 0) {
+  static int supported_lzma_enabled = -1;
+  if (supported == 0 || supported_lzma_enabled != lzma_enabled) {
     compress_method_t m;
+    supported = 0;
     for (m = NO_METHOD; m <= UNKNOWN_METHOD; ++m) {
       if (tor_compress_supports_method(m)) {
         supported |= (1u << m);
       }
     }
+    supported_lzma_enabled = lzma_enabled;
   }
   return supported;
 }

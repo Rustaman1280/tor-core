@@ -280,6 +280,8 @@ cdm_diff_ht_check_and_note_pending(consensus_flavor_t flav,
   int result = 0;
   for (u = 0; u < n_diff_compression_methods(); ++u) {
     compress_method_t method = compress_diffs_with[u];
+    if (! tor_compress_supports_method(method))
+      continue; // Disabled at runtime (e.g. UseLZMA=0)
     memset(&search, 0, sizeof(cdm_diff_t));
     search.flavor = flav;
     search.compress_method = method;
@@ -1321,6 +1323,8 @@ compress_multiple(compressed_result_t *results_out, int n_methods,
   int i;
   for (i = 0; i < n_methods; ++i) {
     compress_method_t method = methods[i];
+    if (! tor_compress_supports_method(method))
+      continue; // Disabled at runtime (e.g. UseLZMA=0); leave result empty.
     const char *methodname = compression_method_get_name(method);
     char *result;
     size_t sz;
@@ -1683,6 +1687,8 @@ consensus_diff_worker_replyfn(void *work_)
   unsigned u;
   for (u = 0; u < ARRAY_LENGTH(handles); ++u) {
     compress_method_t method = compress_diffs_with[u];
+    if (! tor_compress_supports_method(method))
+      continue; // Disabled at runtime (e.g. UseLZMA=0)
     if (cache) {
       consensus_cache_entry_handle_t *h = handles[u];
       int this_status = status;

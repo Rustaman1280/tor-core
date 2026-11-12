@@ -917,6 +917,12 @@ struct or_options_t {
    * If -1, Tor decides. */
   int UseMicrodescriptors;
 
+  /** If 0, never use the LZMA compression method for directory documents,
+   * even if liblzma is available.  Each LZMA encoder state uses tens of
+   * megabytes of RAM, so disabling LZMA can greatly reduce memory usage on
+   * low-memory systems. */
+  int UseLZMA;
+
   /** File where we should write the ControlPort. */
   char *ControlPortWriteToFile;
   /** Should that file be group-readable? */

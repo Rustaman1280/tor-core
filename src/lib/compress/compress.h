@@ -53,6 +53,11 @@ MOCK_DECL(int,tor_compress_is_compression_bomb,(size_t size_in,
 
 int tor_compress_supports_method(compress_method_t method);
 unsigned tor_compress_get_supported_method_bitmask(void);
+
+/** Enable or disable the LZMA compression method at runtime, as if Tor had
+ * been built with or without liblzma support.  This is controlled by the
+ * UseLZMA configuration option. */
+void tor_compress_set_lzma_enabled(int enabled);
 const char *compression_method_get_name(compress_method_t method);
 const char *compression_method_get_human_name(compress_method_t method);
 compress_method_t compression_method_get_by_name(const char *name);

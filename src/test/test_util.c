@@ -6660,6 +6660,27 @@ test_util_monotonic_time_add_msec(void *arg)
 }
 
 static void
+test_util_monotonic_time_msec32_large(void *arg)
+{
+  (void) arg;
+  monotime_coarse_t ct1, ct2;
+  monotime_init();
+
+  monotime_coarse_get(&ct1);
+
+  /* On Apple Silicon, 400 seconds was past the old helper's
+   * divide-before-multiply threshold. */
+  monotime_coarse_add_msec(&ct2, &ct1, 400*1000);
+  tt_i64_op(monotime_coarse_diff_msec(&ct1, &ct2), OP_EQ, 400*1000);
+  // The 32-bit variant must be within 1% of the regular one.
+  tt_int_op(monotime_coarse_diff_msec32_(&ct1, &ct2), OP_GT, 396*1000);
+  tt_int_op(monotime_coarse_diff_msec32_(&ct1, &ct2), OP_LT, 404*1000);
+
+ done:
+  ;
+}
+
+static void
 test_util_nowrap_math(void *arg)
 {
   (void)arg;
@@ -7058,6 +7079,7 @@ struct testcase_t util_tests[] = {
   UTIL_TEST(monotonic_time_ratchet, TT_FORK),
   UTIL_TEST(monotonic_time_zero, 0),
   UTIL_TEST(monotonic_time_add_msec, 0),
+  UTIL_TEST(monotonic_time_msec32_large, 0),
   UTIL_TEST(timegm_real, 0),
   UTIL_TEST(htonll, 0),
   UTIL_TEST(get_unquoted_path, 0),

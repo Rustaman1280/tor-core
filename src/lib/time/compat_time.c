@@ -241,8 +241,6 @@ monotime_reset_ratchets_for_testing(void)
  * nanoseconds.
  */
 static struct mach_timebase_info mach_time_info;
-static struct mach_timebase_info mach_time_info_msec_cvt;
-static int32_t mach_time_msec_cvt_threshold;
 static int monotime_shift = 0;
 
 static void
@@ -262,18 +260,6 @@ monotime_init_internal(void)
       / mach_time_info.numer;
     // requires that tor_log2(0) == 0.
     monotime_shift = tor_log2(ticks_per_ms);
-  }
-  {
-    // For converting ticks to milliseconds in a 32-bit-friendly way, we
-    // will first right-shift by 20, and then multiply by 2048/1953, since
-    // (1<<20) * 1953/2048 is about 1e6.  We precompute a new numerator and
-    // denominator here to avoid multiple multiplies.
-    mach_time_info_msec_cvt.numer = mach_time_info.numer * 2048;
-    mach_time_info_msec_cvt.denom = mach_time_info.denom * 1953;
-    // For any value above this amount, we should divide before multiplying,
-    // to avoid overflow.  For a value below this, we should multiply
-    // before dividing, to improve accuracy.
-    mach_time_msec_cvt_threshold = INT32_MAX / mach_time_info_msec_cvt.numer;
   }
 }
 
@@ -336,17 +322,17 @@ monotime_coarse_diff_msec32_(const monotime_coarse_t *start,
     monotime_init();
   }
   const int64_t diff_ticks = end->abstime_ - start->abstime_;
+  const int64_t diff_msec =
+    (diff_ticks * mach_time_info.numer) /
+    (mach_time_info.denom * ONE_MILLION);
 
-  /* We already require in di_ops.c that right-shift performs a sign-extend. */
-  const int32_t diff_microticks = (int32_t)(diff_ticks >> 20);
-
-  if (diff_microticks >= mach_time_msec_cvt_threshold) {
-    return (diff_microticks / mach_time_info_msec_cvt.denom) *
-      mach_time_info_msec_cvt.numer;
-  } else {
-    return (diff_microticks * mach_time_info_msec_cvt.numer) /
-      mach_time_info_msec_cvt.denom;
+  if (diff_msec > INT32_MAX) {
+    return INT32_MAX;
   }
+  if (diff_msec < INT32_MIN) {
+    return INT32_MIN;
+  }
+  return (int32_t)diff_msec;
 }
 
 uint32_t

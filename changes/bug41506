@@ -1,0 +1,6 @@
+  o Minor bugfixes (macOS):
+    - Fix the 32-bit millisecond conversion helper on macOS, which shifted
+      the tick count right by a fixed 20 bits before applying the
+      timebase. On Apple Silicon that dropped up to about 44 ms, and much
+      more above about 6 minutes, so the monotonic_time_add_msec unit test
+      failed there. Fixes bug 41506; bugfix on 0.3.4.1-alpha.

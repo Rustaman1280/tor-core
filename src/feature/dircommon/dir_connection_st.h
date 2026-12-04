@@ -53,6 +53,10 @@ struct dir_connection_t {
    * for this connection (if any). */
   struct circuit_guard_state_t *guard_state;
 
+  /** Launch-time diagnostic attribution, including hinted certificate
+   * requests without guard state. Never affects guard reachability. */
+  unsigned int bridge_dir_request:1;
+
   char identity_digest[DIGEST_LEN]; /**< Hash of the public RSA key for
                                      * the directory server's signing key. */
 

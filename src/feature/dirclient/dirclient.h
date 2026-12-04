@@ -20,7 +20,13 @@ int directories_have_accepted_server_descriptor(void);
 void directory_post_to_dirservers(uint8_t dir_purpose, uint8_t router_purpose,
                                   dirinfo_type_t type, const char *payload,
                                   size_t payload_len, size_t extrainfo_len);
-MOCK_DECL(void, directory_get_from_dirserver, (
+/** Result of trying to launch a directory request. */
+typedef enum {
+  DIR_REQUEST_DEFERRED, /**< Local eligibility gate; do not advance backoff. */
+  DIR_REQUEST_ATTEMPTED, /**< Committed, including synchronous failures. */
+  DIR_REQUEST_UNAVAILABLE, /**< No directory route; retain failure backoff. */
+} dir_request_launch_status_t;
+MOCK_DECL(dir_request_launch_status_t, directory_get_from_dirserver, (
                           uint8_t dir_purpose,
                           uint8_t router_purpose,
                           const char *resource,
@@ -84,7 +90,7 @@ void directory_request_set_routerstatus(directory_request_t *req,
 void directory_request_add_header(directory_request_t *req,
                                   const char *key,
                                   const char *val);
-MOCK_DECL(void, directory_initiate_request, (directory_request_t *request));
+void directory_initiate_request(directory_request_t *request);
 
 int router_supports_extrainfo(const char *identity_digest, int is_authority);
 
@@ -93,6 +99,9 @@ void connection_dir_client_refetch_hsdesc_if_needed(
                                           dir_connection_t *dir_conn);
 
 #ifdef DIRCLIENT_PRIVATE
+/* Tests replace the transport boundary, preserving launch accounting. */
+MOCK_DECL(STATIC void, directory_initiate_request_impl,
+          (directory_request_t *request));
 struct directory_request_t {
   /**
    * These fields specify which directory we're contacting.  Routerstatus,
@@ -127,10 +136,11 @@ struct directory_request_t {
   struct config_line_t *additional_headers;
   /** Hidden-service-specific information for v3+. */
   const hs_ident_dir_conn_t *hs_ident;
-  /** Used internally to directory.c: gets informed when the attempt to
-   * connect to the directory succeeds or fails, if that attempt bears on the
-   * directory's usability as a directory guard. */
+  /** Owned selection state, transferred to the connection at launch.
+   * Freeing an unlaunched request cancels the selection. */
   struct circuit_guard_state_t *guard_state;
+  /** Launch-time provenance, including bridge requests without guard state. */
+  bool bridge_dir_request;
 };
 
 /** A structure to hold arguments passed into each directory response
@@ -158,7 +168,7 @@ STATIC const char *dir_conn_purpose_to_string(int purpose);
 STATIC int handle_response_fetch_hsdesc_v3(dir_connection_t *conn,
                                           const response_handler_args_t *args);
 STATIC int handle_response_fetch_microdesc(dir_connection_t *conn,
-                                 const response_handler_args_t *args);
+                                          const response_handler_args_t *args);
 
 STATIC int handle_response_fetch_consensus(dir_connection_t *conn,
                                          const response_handler_args_t *args);

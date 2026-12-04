@@ -64,7 +64,7 @@ get_my_v3_authority_cert_m(void)
 /* 4 digests + 3 sep + pre + post + NULL */
 static char output[4*BASE64_DIGEST256_LEN+3+2+2+1];
 
-static void
+static dir_request_launch_status_t
 mock_get_from_dirserver(uint8_t dir_purpose, uint8_t router_purpose,
                         const char *resource, int pds_flags,
                         download_want_authority_t want_authority)
@@ -75,8 +75,9 @@ mock_get_from_dirserver(uint8_t dir_purpose, uint8_t router_purpose,
   (void)want_authority;
   tt_assert(resource);
   strlcpy(output, resource, sizeof(output));
+  return DIR_REQUEST_ATTEMPTED;
  done:
-  ;
+  return DIR_REQUEST_UNAVAILABLE;
 }
 
 static void
@@ -148,76 +149,6 @@ test_routerlist_launch_descriptor_downloads(void *arg)
   smartlist_free(downloadable);
 }
 
-static void
-construct_consensus(char **consensus_text_md, time_t now)
-{
-  networkstatus_t *vote = NULL;
-  networkstatus_t *v1 = NULL, *v2 = NULL, *v3 = NULL;
-  networkstatus_voter_info_t *voter = NULL;
-  authority_cert_t *cert1=NULL, *cert2=NULL, *cert3=NULL;
-  crypto_pk_t *sign_skey_1=NULL, *sign_skey_2=NULL, *sign_skey_3=NULL;
-  crypto_pk_t *sign_skey_leg=NULL;
-  smartlist_t *votes = NULL;
-  int n_vrs;
-
-  tt_assert(!dir_common_authority_pk_init(&cert1, &cert2, &cert3,
-                                          &sign_skey_1, &sign_skey_2,
-                                          &sign_skey_3));
-  sign_skey_leg = pk_generate(4);
-
-  dir_common_construct_vote_1(&vote, cert1, sign_skey_1,
-                              &dir_common_gen_routerstatus_for_v3ns,
-                              &v1, &n_vrs, now, 1);
-  networkstatus_vote_free(vote);
-  tt_assert(v1);
-  tt_int_op(n_vrs, OP_EQ, 4);
-  tt_int_op(smartlist_len(v1->routerstatus_list), OP_EQ, 4);
-
-  dir_common_construct_vote_2(&vote, cert2, sign_skey_2,
-                              &dir_common_gen_routerstatus_for_v3ns,
-                              &v2, &n_vrs, now, 1);
-  networkstatus_vote_free(vote);
-  tt_assert(v2);
-  tt_int_op(n_vrs, OP_EQ, 4);
-  tt_int_op(smartlist_len(v2->routerstatus_list), OP_EQ, 4);
-
-  dir_common_construct_vote_3(&vote, cert3, sign_skey_3,
-                              &dir_common_gen_routerstatus_for_v3ns,
-                              &v3, &n_vrs, now, 1);
-
-  tt_assert(v3);
-  tt_int_op(n_vrs, OP_EQ, 4);
-  tt_int_op(smartlist_len(v3->routerstatus_list), OP_EQ, 4);
-  networkstatus_vote_free(vote);
-  votes = smartlist_new();
-  smartlist_add(votes, v1);
-  smartlist_add(votes, v2);
-  smartlist_add(votes, v3);
-
-  *consensus_text_md = networkstatus_compute_consensus(votes, 3,
-                                                   cert1->identity_key,
-                                                   sign_skey_1,
-                                                   "AAAAAAAAAAAAAAAAAAAA",
-                                                   sign_skey_leg,
-                                                   FLAV_MICRODESC);
-
-  tt_assert(*consensus_text_md);
-
- done:
-  tor_free(voter);
-  networkstatus_vote_free(v1);
-  networkstatus_vote_free(v2);
-  networkstatus_vote_free(v3);
-  smartlist_free(votes);
-  authority_cert_free(cert1);
-  authority_cert_free(cert2);
-  authority_cert_free(cert3);
-  crypto_pk_free(sign_skey_1);
-  crypto_pk_free(sign_skey_2);
-  crypto_pk_free(sign_skey_3);
-  crypto_pk_free(sign_skey_leg);
-}
-
 static int mock_usable_consensus_flavor_value = FLAV_NS;
 
 static int
@@ -273,7 +204,7 @@ test_router_pick_directory_server_impl(void *arg)
   rs = router_pick_directory_server_impl(V3_DIRINFO, (const int) 0, NULL);
   tt_ptr_op(rs, OP_EQ, NULL);
 
-  construct_consensus(&consensus_text_md, now);
+  dir_common_construct_consensus(&consensus_text_md, now);
   tt_assert(consensus_text_md);
   con_md = networkstatus_parse_vote_from_string(consensus_text_md,
                                                 strlen(consensus_text_md),
@@ -492,7 +423,7 @@ test_directory_guard_fetch_with_no_dirinfo(void *arg)
   /* Mock some functions */
   dummy_state = tor_malloc_zero(sizeof(or_state_t));
   MOCK(get_or_state, get_or_state_replacement);
-  MOCK(directory_initiate_request, mock_directory_initiate_request);
+  MOCK(directory_initiate_request_impl, mock_directory_initiate_request);
   /* we need to mock this one to avoid memleaks */
   MOCK(circuit_guard_state_new, mock_circuit_guard_state_new);
 
@@ -514,7 +445,7 @@ test_directory_guard_fetch_with_no_dirinfo(void *arg)
   conn->requested_resource = tor_strdup("ns");
 
   /* Construct a consensus */
-  construct_consensus(&consensus_text_md, now);
+  dir_common_construct_consensus(&consensus_text_md, now);
   tt_assert(consensus_text_md);
 
   /* Place the consensus in the dirconn */
@@ -657,7 +588,7 @@ test_skew_common(void *arg, time_t now, unsigned long *offset)
   sr_init(0);
   UNMOCK(get_my_v3_authority_cert);
 
-  construct_consensus(&consensus, now);
+  dir_common_construct_consensus(&consensus, now);
   tt_assert(consensus);
 
   update_approx_time(now + *offset);
@@ -706,7 +637,7 @@ test_early_consensus(void *arg)
   /* Can't use expect_single_log_msg() because of unrecognized authorities */
   expect_log_msg_containing("behind the time published in the consensus");
   tt_int_op(retval, OP_EQ, 0);
-  /* This depends on construct_consensus() setting valid_after=now+1000 */
+  /* The shared consensus fixture sets valid_after=now+1000. */
   tt_int_op(mock_apparent_skew, OP_EQ, offset - 1000);
  done:
   teardown_capture_of_logs();
@@ -788,7 +719,7 @@ struct testcase_t routerlist_tests[] = {
   ROUTER(pick_directory_server_impl, TT_FORK),
   { "directory_guard_fetch_with_no_dirinfo",
     test_directory_guard_fetch_with_no_dirinfo, TT_FORK, NULL, NULL },
-  /* These depend on construct_consensus() setting
+  /* These depend on dir_common_construct_consensus() setting
    * valid_after=now+1000 and dist_seconds=250 */
   TIMELY("timely_consensus1", "1010"),
   TIMELY("timely_consensus2", "1000"),

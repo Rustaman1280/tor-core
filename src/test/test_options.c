@@ -3793,6 +3793,27 @@ test_options_validate__testing_options(void *ignored)
                       "is way too low.", ENABLE_AUTHORITY_BRIDGE);
 
   free_options_test_data(tdata);
+  tdata = get_options_test_data("TestingConsensusGuardAttemptInterval 1\n");
+  ret = options_validate(NULL, tdata->opt, &msg);
+  tt_int_op(ret, OP_EQ, -1);
+  tt_str_op(msg, OP_EQ, "TestingConsensusGuardAttemptInterval may only be "
+            "changed in testing Tor networks!");
+  tor_free(msg);
+
+  free_options_test_data(tdata);
+  tdata = get_options_test_data(VALID_DIR_AUTH "TestingTorNetwork 1\n");
+  tdata->opt->TestingConsensusGuardAttemptInterval = 0;
+  ret = options_validate(NULL, tdata->opt, &msg);
+  tt_int_op(ret, OP_EQ, -1);
+  tt_str_op(msg, OP_EQ,
+            "TestingConsensusGuardAttemptInterval must be positive.");
+  tor_free(msg);
+  tdata->opt->TestingConsensusGuardAttemptInterval = 1;
+  ret = options_validate(NULL, tdata->opt, &msg);
+  tt_int_op(ret, OP_EQ, 0);
+  tt_ptr_op(msg, OP_EQ, NULL);
+
+  free_options_test_data(tdata);
   tdata = get_options_test_data("TestingEnableConnBwEvent 1\n");
   ret = options_validate(NULL, tdata->opt, &msg);
   tt_int_op(ret, OP_EQ, -1);

@@ -360,8 +360,8 @@ already_have_cert(authority_cert_t *cert)
  * <b>source</b> is TRUSTED_DIRS_CERTS_SRC_FROM_STORE, the certificates are
  * from the cache, and we don't need to flush them to disk.  If we are a
  * dirauth loading our own cert, source is TRUSTED_DIRS_CERTS_SRC_SELF.
- * Otherwise, source is download type: TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_DIGEST
- * or TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_SK_DIGEST.  If <b>flush</b> is true, we
+ * Otherwise, source is TRUSTED_DIRS_CERTS_SRC_DOWNLOAD.
+ * If <b>flush</b> is true, we
  * need to flush any changed certificates to disk now.  Return 0 on success,
  * -1 if any certs fail to parse.
  *
@@ -399,40 +399,9 @@ trusted_dirs_load_certs_from_string(const char *contents, int source,
                from_store ? "cached" : "downloaded",
                ds ? ds->nickname : "an old or new authority");
 
-      /*
-       * A duplicate on download should be treated as a failure, so we call
-       * authority_cert_dl_failed() to reset the download status to make sure
-       * we can't try again.  Since we've implemented the fp-sk mechanism
-       * to download certs by signing key, this should be much rarer than it
-       * was and is perhaps cause for concern.
-       */
-      if (!from_store) {
-        if (authdir_mode(get_options())) {
-          log_warn(LD_DIR,
-                   "Got a certificate for %s, but we already have it. "
-                   "Maybe they haven't updated it. Waiting for a while.",
-                   ds ? ds->nickname : "an old or new authority");
-        } else {
-          log_info(LD_DIR,
-                   "Got a certificate for %s, but we already have it. "
-                   "Maybe they haven't updated it. Waiting for a while.",
-                   ds ? ds->nickname : "an old or new authority");
-        }
-
-        /*
-         * This is where we care about the source; authority_cert_dl_failed()
-         * needs to know whether the download was by fp or (fp,sk) pair to
-         * twiddle the right bit in the download map.
-         */
-        if (source == TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_DIGEST) {
-          authority_cert_dl_failed(cert->cache_info.identity_digest,
-                                   NULL, 404);
-        } else if (source == TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_SK_DIGEST) {
-          authority_cert_dl_failed(cert->cache_info.identity_digest,
-                                   cert->signing_key_digest, 404);
-        }
-      }
-
+      /* The response handler accounts for unfulfilled requests after all
+       * certificates have been loaded. Duplicates alone do not tell us
+       * whether the requested certificate is available and current. */
       authority_cert_free(cert);
       continue;
     }

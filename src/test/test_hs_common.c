@@ -6,6 +6,7 @@
  * \brief Test hidden service common functionalities.
  */
 
+#define DIRCLIENT_PRIVATE
 #define CONNECTION_EDGE_PRIVATE
 #define HS_COMMON_PRIVATE
 #define HS_CLIENT_PRIVATE
@@ -478,7 +479,7 @@ test_desc_reupload_logic(void *arg)
        get_or_state_replacement);
   MOCK(networkstatus_get_latest_consensus,
        mock_networkstatus_get_latest_consensus);
-  MOCK(directory_initiate_request,
+  MOCK(directory_initiate_request_impl,
        mock_directory_initiate_request);
   MOCK(hs_desc_encode_descriptor,
        mock_hs_desc_encode_descriptor);
@@ -1802,7 +1803,7 @@ test_client_service_hsdir_set_sync(void *arg)
        get_or_state_replacement);
   MOCK(hs_desc_encode_descriptor,
        mock_hs_desc_encode_descriptor);
-  MOCK(directory_initiate_request,
+  MOCK(directory_initiate_request_impl,
        mock_directory_initiate_request);
 
   hs_init();

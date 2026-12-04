@@ -857,6 +857,9 @@ struct or_options_t {
    * it?  Only altered on testing networks. */
   int TestingDirConnectionMaxStall;
 
+  /** Consensus attempt interval; single-bridge clients cap and jitter it. */
+  int TestingConsensusGuardAttemptInterval;
+
   /** How many simultaneous in-progress connections will we make when trying
    * to fetch a consensus before we wait for one to complete, timeout, or
    * error out?  Only altered on testing networks. */

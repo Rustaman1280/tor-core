@@ -30,6 +30,8 @@
 #include "feature/nodelist/routerinfo.h"
 #include "feature/nodelist/routerlist.h"
 #include "feature/nodelist/routerset.h"
+#include "lib/time/compat_time.h"
+#include "core/or/connection_st.h"
 
 #include "core/or/extend_info_st.h"
 #include "feature/nodelist/node_st.h"
@@ -59,6 +61,11 @@ struct bridge_info_t {
 
   /** When should we next try to fetch a descriptor for this bridge? */
   download_status_t fetch_status;
+  /** Transient grace period for the first committed descriptor fetch.
+   * Retrying must not make a descriptorless bridge block bootstrap again. */
+  uint64_t descriptor_wait_deadline_msec;
+  bool descriptor_wait_over;
+  bool descriptor_wait_direct;
 
   /** A smartlist of k=v values to be passed to the SOCKS proxy, if
       transports are used for this bridge. */
@@ -77,6 +84,73 @@ static void rewrite_node_address_for_bridge(const bridge_info_t *bridge,
  * in this list does not necessarily correspond to the order of bridges
  * in the torrc. */
 static smartlist_t *bridge_list = NULL;
+
+/** Whether this bridge has exhausted its initial descriptor-fetch grace.
+ * This says nothing about OR reachability or the descriptor retry schedule. */
+bool
+bridge_descriptor_wait_is_over(const bridge_info_t *bridge)
+{
+  return bridge->descriptor_wait_over;
+}
+
+/** End a descriptorless bridge's bootstrap grace without changing its OR
+ * reachability or its descriptor download schedule. */
+static void
+bridge_end_descriptor_wait(bridge_info_t *bridge, const char *reason)
+{
+  if (bridge->descriptor_wait_over)
+    return;
+  bridge->descriptor_wait_over = true;
+  router_dir_info_changed();
+  log_notice(LD_DIR, "Bridge at %s has not supplied its descriptor: %s. "
+             "Allowing other usable bridges to proceed.",
+             safe_str_client(fmt_addrport(&bridge->addr, bridge->port)),
+             reason);
+}
+
+/** Start the grace period once. Falling back from an authority to a direct
+ * fetch must not extend the deadline, nor may subsequent retries reset it. */
+static void
+bridge_start_descriptor_wait(bridge_info_t *bridge, bool direct)
+{
+  if (!bridge->descriptor_wait_deadline_msec) {
+    bridge->descriptor_wait_deadline_msec = monotime_coarse_absolute_msec() +
+          (uint64_t)get_options()->TestingDirConnectionMaxStall * 1000;
+    bridge->descriptor_wait_direct = direct;
+  } else if (direct) {
+    bridge->descriptor_wait_direct = true;
+  }
+}
+
+/** Reconsider an initial descriptor wait from the existing periodic fetch
+ * callback, including when document backoff prevents another launch. */
+static void
+bridge_check_descriptor_wait(bridge_info_t *bridge)
+{
+  if (!bridge->descriptor_wait_deadline_msec || bridge->descriptor_wait_over)
+    return;
+  const node_t *node = node_get_by_id(bridge->identity);
+  if (node && node->ri)
+    return;
+  if (monotime_coarse_absolute_msec() >=
+      bridge->descriptor_wait_deadline_msec) {
+    bridge_end_descriptor_wait(bridge,
+        "initial descriptor wait timed out; "
+        "fetches will continue on their retry schedule");
+    return;
+  }
+  /* Authority requests use the authority's address, not the bridge's. Their
+   * grace is bounded by the deadline even if a response never completes. */
+  if (!bridge->descriptor_wait_direct)
+    return;
+  const connection_t *conn = connection_get_by_type_addr_port_purpose(
+      CONN_TYPE_DIR, &bridge->addr, bridge->port,
+      DIR_PURPOSE_FETCH_SERVERDESC);
+  if (conn)
+    return;
+  bridge_end_descriptor_wait(bridge, "initial direct fetch ended; "
+                             "fetches will continue on their retry schedule");
+}
 
 /** Mark every entry of the bridge list to be removed on our next call to
  * sweep_bridge_list unless it has first been un-marked. */
@@ -718,7 +792,8 @@ launch_direct_bridge_descriptor_fetch(bridge_info_t *bridge)
              "transport called \"%s\".",
              safe_str_client(fmt_and_decorate_addr(&bridge->addr)),
              bridget_get_transport_name(bridge));
-    return; /* Can't use this bridge; it has not */
+    bridge_end_descriptor_wait(bridge, "configured transport is unavailable");
+    return;
   }
 
   if (routerset_contains_bridge(options->ExcludeNodes, bridge)) {
@@ -759,6 +834,7 @@ launch_direct_bridge_descriptor_fetch(bridge_info_t *bridge)
   if (guard_state) {
     directory_request_set_guard_state(req, guard_state);
   }
+  bridge_start_descriptor_wait(bridge, true);
   directory_initiate_request(req);
   directory_request_free(req);
 }
@@ -795,6 +871,7 @@ fetch_bridge_descriptors(const or_options_t *options, time_t now)
 
   SMARTLIST_FOREACH_BEGIN(bridge_list, bridge_info_t *, bridge)
     {
+      bridge_check_descriptor_wait(bridge);
       /* This resets the download status on first use */
       if (!download_status_is_ready(&bridge->fetch_status, now))
         continue; /* don't bother, no need to retry yet */
@@ -850,6 +927,7 @@ fetch_bridge_descriptors(const or_options_t *options, time_t now)
         memcpy(resource+3+HEX_DIGEST_LEN, ".z", 3);
         log_info(LD_DIR, "Fetching bridge info '%s' from bridge authority.",
                  resource);
+        bridge_start_descriptor_wait(bridge, false);
         directory_get_from_dirserver(DIR_PURPOSE_FETCH_SERVERDESC,
                 ROUTER_PURPOSE_BRIDGE, resource, 0, DL_WANT_AUTHORITY);
       }
@@ -1014,6 +1092,10 @@ learned_bridge_descriptor(routerinfo_t *ri, int from_cache, int desc_is_new)
 
     if (bridge) { /* if we actually want to use this one */
       node_t *node;
+      /* Descriptor presence already restores normal guard preference. Keep
+       * the initial grace state: later descriptor loss must not block usable
+       * bridges until the (potentially hours-away) next download attempt. */
+      router_dir_info_changed();
       if (!from_cache) {
         /* This schedules the re-fetch at a constant interval, which produces
          * a pattern of bridge traffic. But it's better than trying all

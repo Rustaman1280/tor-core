@@ -116,6 +116,7 @@
 #define ENTRYNODES_PRIVATE
 
 #include "core/or/or.h"
+#include "lib/time/compat_time.h"
 #include "app/config/config.h"
 #include "lib/confmgt/confmgt.h"
 #include "app/config/statefile.h"
@@ -1175,8 +1176,8 @@ reasonably_live_consensus_is_missing(const guard_selection_t *gs)
 /**
  * Add new guards to the sampled guards in <b>gs</b> until there are
  * enough usable filtered guards, but never grow the sample beyond its
- * maximum size.  Return the last guard added, or NULL if none were
- * added.
+ * maximum size. Bridge selections include every configured bridge instead.
+ * Return the last guard added, or NULL if none were added.
  */
 STATIC entry_guard_t *
 entry_guards_expand_sample(guard_selection_t *gs)
@@ -1203,7 +1204,10 @@ entry_guards_expand_sample(guard_selection_t *gs)
            "in the sample, and %d eligible guards to extend it with.",
            n_sampled, smartlist_len(eligible_guards));
 
-  while (n_usable_filtered_guards < min_filtered_sample) {
+  /* Every configured bridge must be available for directory failover. OR
+   * reachability alone does not tell us which can supply directory data. */
+  while (gs->type == GS_TYPE_BRIDGE ||
+         n_usable_filtered_guards < min_filtered_sample) {
     /* Has our sample grown too large to expand? */
     if (n_sampled >= max_sample) {
       log_info(LD_GUARD, "Not expanding the guard sample any further; "
@@ -1214,14 +1218,12 @@ entry_guards_expand_sample(guard_selection_t *gs)
 
     /* Did we run out of guards? */
     if (smartlist_len(eligible_guards) == 0) {
-      /* LCOV_EXCL_START
-         As long as MAX_SAMPLE_THRESHOLD makes can't be adjusted to
-         allow all guards to be sampled, this can't be reached.
-       */
-      log_info(LD_GUARD, "Not expanding the guard sample any further; "
-               "just ran out of eligible guards");
+      /* Exhausting the configured bridge list is normal: bridge expansion
+       * deliberately includes every eligible configured bridge. */
+      log_fn(gs->type == GS_TYPE_BRIDGE ? LOG_DEBUG : LOG_INFO, LD_GUARD,
+             "Not expanding the guard sample any further; "
+             "just ran out of eligible guards");
       goto done;
-      /* LCOV_EXCL_STOP */
     }
 
     /* Otherwise we can add at least one new guard. */
@@ -2135,6 +2137,16 @@ entry_guards_note_internet_connectivity(guard_selection_t *gs)
   gs->last_time_on_internet = approx_time();
 }
 
+/** Bridges need their descriptor even for directory circuits, since it
+ * supplies the address and keys. Direct descriptor fetches use explicit
+ * state. */
+static bool
+entry_guard_usage_needs_descriptor(const guard_selection_t *gs,
+                                   guard_usage_t usage)
+{
+  return usage == GUARD_USAGE_TRAFFIC || gs->type == GS_TYPE_BRIDGE;
+}
+
 /**
  * Pick a primary guard for use with a circuit, if available. Update the
  * <b>last_tried_to_connect</b> time and the <b>is_pending</b> fields of the
@@ -2147,7 +2159,7 @@ select_primary_guard_for_circuit(guard_selection_t *gs,
                                  const entry_guard_restriction_t *rst,
                                  unsigned *state_out)
 {
-  const int need_descriptor = (usage == GUARD_USAGE_TRAFFIC);
+  const bool need_descriptor = entry_guard_usage_needs_descriptor(gs, usage);
   entry_guard_t *chosen_guard = NULL;
 
   int num_entry_guards_to_consider = get_n_primary_guards_to_use(usage);
@@ -2241,7 +2253,7 @@ select_confirmed_guard_for_circuit(guard_selection_t *gs,
                                   const entry_guard_restriction_t *rst,
                                   unsigned *state_out)
 {
-  const int need_descriptor = (usage == GUARD_USAGE_TRAFFIC);
+  const bool need_descriptor = entry_guard_usage_needs_descriptor(gs, usage);
 
   SMARTLIST_FOREACH_BEGIN(gs->confirmed_entry_guards, entry_guard_t *, guard) {
     if (guard->is_primary)
@@ -2278,7 +2290,7 @@ select_filtered_guard_for_circuit(guard_selection_t *gs,
                                   const entry_guard_restriction_t *rst,
                                   unsigned *state_out)
 {
-  const int need_descriptor = (usage == GUARD_USAGE_TRAFFIC);
+  const bool need_descriptor = entry_guard_usage_needs_descriptor(gs, usage);
   entry_guard_t *chosen_guard = NULL;
   unsigned flags = 0;
   if (need_descriptor)
@@ -2393,18 +2405,10 @@ entry_guards_note_guard_failure(guard_selection_t *gs,
   router_dir_info_changed();
 }
 
-/**
- * Note that we successfully connected to, and built a circuit through
- * <b>guard</b>. Given the old guard-state of the circuit in <b>old_state</b>,
- * return the new guard-state of the circuit.
- *
- * Be aware: the circuit is only usable when its guard-state becomes
- * GUARD_CIRC_STATE_COMPLETE.
- **/
-STATIC unsigned
-entry_guards_note_guard_success(guard_selection_t *gs,
-                                entry_guard_t *guard,
-                                unsigned old_state)
+/** Record evidence of connectivity without confirming or promoting a guard.
+ * Return the previous connectivity timestamp for primary retry decisions. */
+static time_t
+entry_guards_note_guard_reachable(guard_selection_t *gs, entry_guard_t *guard)
 {
   tor_assert(gs);
 
@@ -2428,6 +2432,25 @@ entry_guards_note_guard_success(guard_selection_t *gs,
   guard->is_pending = 0;
   if (guard->is_filtered_guard)
     guard->is_usable_filtered_guard = 1;
+
+  return last_time_on_internet;
+}
+
+/**
+ * Note that we successfully connected to, and built a circuit through
+ * <b>guard</b>. Given the old guard-state of the circuit in <b>old_state</b>,
+ * return the new guard-state of the circuit.
+ *
+ * Be aware: the circuit is only usable when its guard-state becomes
+ * GUARD_CIRC_STATE_COMPLETE.
+ **/
+STATIC unsigned
+entry_guards_note_guard_success(guard_selection_t *gs,
+                                entry_guard_t *guard,
+                                unsigned old_state)
+{
+  const time_t last_time_on_internet =
+    entry_guards_note_guard_reachable(gs, guard);
 
   if (guard->confirmed_idx < 0) {
     make_guard_confirmed(gs, guard);
@@ -2637,6 +2660,29 @@ entry_guard_succeeded(circuit_guard_state_t **guard_state_p)
   }
 }
 
+/** A directory response proves connectivity, even if its HTTP status or
+ * body is unusable. It does not confirm a traffic guard or make a waiting
+ * traffic circuit usable. The caller retains ownership of the request state;
+ * expired guard handles are harmless. */
+void
+entry_guard_dir_succeeded(const circuit_guard_state_t *guard_state)
+{
+  entry_guard_t *guard = guard_state ?
+    entry_guard_handle_get(guard_state->guard) : NULL;
+  if (!guard)
+    return;
+  guard_selection_t *gs = guard->in_selection;
+  const time_t last_time_on_internet =
+    entry_guards_note_guard_reachable(gs, guard);
+  if (!guard->is_primary &&
+      last_time_on_internet + get_internet_likely_down_interval() <
+        approx_time()) {
+    mark_primary_guards_maybe_reachable(gs);
+  }
+  log_info(LD_GUARD, "Recorded directory response from %s without "
+           "confirming a traffic guard.", entry_guard_describe(guard));
+}
+
 /** Cancel the selection of *<b>guard_state_p</b> without declaring
  * success or failure. It is safe to call this function if success or
  * failure _has_ already been declared. */
@@ -2692,19 +2738,30 @@ entry_guard_connection_failed(struct entry_guard_handle_t *handle)
   entry_guards_note_guard_failure(guard->in_selection, guard);
 }
 
-/**
- * Return true iff every primary guard in <b>gs</b> is believed to
- * be unreachable.
- */
+/** A configured bridge without a descriptor may stop blocking other bridges
+ * after its initial fetch has ended or exhausted its grace period. */
+static bool
+entry_guard_bridge_descriptor_wait_is_over(const entry_guard_t *guard)
+{
+  if (guard->in_selection->type != GS_TYPE_BRIDGE ||
+      guard_has_descriptor(guard))
+    return false;
+  const bridge_info_t *bridge = get_bridge_info_for_guard(guard);
+  return bridge && bridge_descriptor_wait_is_over(bridge);
+}
+
+/** Return true iff no primary can currently block a waiting circuit: each
+ * is unreachable or is a bridge whose initial descriptor wait has ended. */
 STATIC int
-entry_guards_all_primary_guards_are_down(guard_selection_t *gs)
+entry_guards_primary_guards_do_not_block(guard_selection_t *gs)
 {
   tor_assert(gs);
   if (!gs->primary_guards_up_to_date)
     entry_guards_update_primary(gs);
   SMARTLIST_FOREACH_BEGIN(gs->primary_entry_guards, entry_guard_t *, guard) {
     entry_guard_consider_retry(guard);
-    if (guard->is_reachable != GUARD_REACHABLE_NO)
+    if (guard->is_reachable != GUARD_REACHABLE_NO &&
+        !entry_guard_bridge_descriptor_wait_is_over(guard))
       return 0;
   } SMARTLIST_FOREACH_END(guard);
   return 1;
@@ -2763,11 +2820,11 @@ entry_guards_upgrade_waiting_circuits(guard_selection_t *gs,
   tor_assert(all_circuits_in);
   tor_assert(newly_complete_out);
 
-  if (! entry_guards_all_primary_guards_are_down(gs)) {
-    /* We only upgrade a waiting circuit if the primary guards are all
-     * down. */
+  if (! entry_guards_primary_guards_do_not_block(gs)) {
+    /* Primaries must be down or unable to supply a bridge descriptor after
+     * their initial fetch grace period. */
     log_debug(LD_GUARD, "Considered upgrading guard-stalled circuits, "
-              "but not all primary guards were definitely down.");
+              "but a primary guard still blocks progress.");
     return 0;
   }
 
@@ -2784,6 +2841,10 @@ entry_guards_upgrade_waiting_circuits(guard_selection_t *gs,
       continue;
     entry_guard_t *guard = entry_guard_handle_get(state->guard);
     if (!guard || guard->in_selection != gs)
+      continue;
+    /* A COMPLETE one-hop descriptor circuit must not restore the blocker
+     * that the primary/readiness checks have already waived. */
+    if (entry_guard_bridge_descriptor_wait_is_over(guard))
       continue;
     if (TO_CIRCUIT(circ)->marked_for_close) {
       /* Don't consider any marked for close circuits. */
@@ -2848,7 +2909,7 @@ entry_guards_upgrade_waiting_circuits(guard_selection_t *gs,
   }
 
   /* " * If any circuit C1 is <waiting_for_better_guard>, AND:
-          * All primary guards have reachable status of <no>.
+          * No primary guard can currently block progress.
           * There is no circuit C2 that "blocks" C1.
          Then, upgrade C1 to <complete>.""
   */
@@ -3544,6 +3605,9 @@ num_bridges_usable,(int use_maybe_reachable))
     /* Not a bridge, or not one we are configured to be able to use. */
     if (! guard->is_filtered_guard)
       continue;
+    /* Directory scheduling must be able to resume after real OR failures,
+     * even when no traffic or descriptor fetch invokes guard selection. */
+    entry_guard_consider_retry(guard);
     /* Definitely not usable */
     if (guard->is_reachable == GUARD_REACHABLE_NO)
       continue;
@@ -3938,11 +4002,333 @@ remove_all_entry_guards(void)
   remove_all_entry_guards_for_guard_selection(get_guard_selection_info());
 }
 
-/** Helper: pick a directory guard, with whatever algorithm is used. */
+/** Is this guard available for directory requests, before applying pending
+ * status, document restrictions, or consensus attempt deadlines? */
+static int
+directory_guard_is_available(entry_guard_t *guard, int bridges)
+{
+  entry_guard_consider_retry(guard);
+  if (!guard->is_usable_filtered_guard)
+    return 0;
+  const node_t *node = node_get_by_id(guard->identity);
+  return node && (bridges ? node->ri != NULL : node->rs != NULL);
+}
+
+/** Collect eligible directory guards in preference order, visiting each once.
+ * Callers apply their exposure limits before cooldown and pending checks. */
+static smartlist_t *
+directory_guard_candidates(guard_selection_t *gs)
+{
+  smartlist_t *candidates = smartlist_new();
+  const smartlist_t *lists[] = { gs->primary_entry_guards,
+                                gs->confirmed_entry_guards,
+                                gs->sampled_entry_guards };
+  for (unsigned i = 0; i < ARRAY_LENGTH(lists); ++i) {
+    SMARTLIST_FOREACH_BEGIN(lists[i], entry_guard_t *, guard) {
+      if ((i > 0 && guard->is_primary) ||
+          (i == 2 && guard->confirmed_idx >= 0) ||
+          !directory_guard_is_available(guard, gs->type == GS_TYPE_BRIDGE))
+        continue;
+      smartlist_add(candidates, guard);
+    } SMARTLIST_FOREACH_END(guard);
+  }
+  return candidates;
+}
+
+/** Restore primary preference only after accepting a usable consensus.
+ * HTTP responses and OR successes do not end a directory retry episode. */
+void
+entry_guards_note_consensus_success(void)
+{
+  guard_selection_t *gs = get_guard_selection_info();
+  gs->consensus_retry_in_progress = false;
+  SMARTLIST_FOREACH(gs->sampled_entry_guards, entry_guard_t *, guard,
+                   guard->consensus_attempted_in_retry = false);
+}
+
+/** Apply the same deadline when a sampled guard appears in the bootstrap
+ * fallback list. No separate fallback identity table is needed. */
+bool
+entry_guard_consensus_is_in_cooldown(const char *identity)
+{
+  guard_selection_t *gs = get_guard_selection_info();
+  const uint64_t now = monotime_coarse_absolute_msec();
+  SMARTLIST_FOREACH_BEGIN(gs->sampled_entry_guards, entry_guard_t *, guard) {
+    if (tor_memeq(identity, guard->identity, DIGEST_LEN))
+      return guard->next_consensus_attempt_msec > now;
+  } SMARTLIST_FOREACH_END(guard);
+  return false;
+}
+
+/** Commit a directory selection, taking ownership of its restriction. */
+static const node_t *
+directory_guard_selected(entry_guard_t *guard,
+                         entry_guard_restriction_t *rst,
+                         circuit_guard_state_t **guard_state_out)
+{
+  guard->last_tried_to_connect = approx_time();
+  if (!guard->is_primary)
+    guard->is_pending = 1;
+  *guard_state_out = circuit_guard_state_new(guard,
+      guard->is_primary ? GUARD_CIRC_STATE_USABLE_ON_COMPLETION :
+                         GUARD_CIRC_STATE_USABLE_IF_NO_BETTER_GUARD, rst);
+  return node_get_by_id(guard->identity);
+}
+
+/** Select by attempt age only after the caller has bounded exposure.
+ * Report why the bounded set cannot currently supply a guard. */
+static entry_guard_t *
+consensus_guard_select(const smartlist_t *candidates, uint64_t now,
+                       consensus_guard_selection_t *selection)
+{
+  entry_guard_t *chosen = NULL;
+  uint64_t retry_at = UINT64_MAX;
+  bool pending = false;
+  SMARTLIST_FOREACH_BEGIN(candidates, entry_guard_t *, guard) {
+    if (guard->next_consensus_attempt_msec > now) {
+      retry_at = MIN(retry_at, guard->next_consensus_attempt_msec);
+      continue;
+    }
+    if (!guard->is_primary && guard->is_pending) {
+      pending = true;
+      continue;
+    }
+    /* Give ordinary primaries one turn in this retry episode before the
+     * spare, regardless of historical attempt timestamps. Once tried, use
+     * age so slow requests cannot starve the spare by outlasting cooldown. */
+    const bool preferred = guard->in_selection->type != GS_TYPE_BRIDGE &&
+      guard->is_primary && !guard->consensus_attempted_in_retry;
+    const bool chosen_preferred = chosen &&
+      chosen->in_selection->type != GS_TYPE_BRIDGE && chosen->is_primary &&
+      !chosen->consensus_attempted_in_retry;
+    if (!chosen || preferred > chosen_preferred ||
+        (preferred == chosen_preferred && guard->next_consensus_attempt_msec <
+                                         chosen->next_consensus_attempt_msec))
+      chosen = guard;
+  } SMARTLIST_FOREACH_END(guard);
+  if (selection) {
+    selection->retry_after_msec = 0;
+    if (chosen) {
+      selection->status = CONSENSUS_GUARD_USABLE;
+    } else if (retry_at != UINT64_MAX) {
+      selection->status = CONSENSUS_GUARD_COOLDOWN;
+      selection->retry_after_msec = retry_at - now;
+    } else {
+      selection->status = pending ? CONSENSUS_GUARD_PENDING :
+                                    CONSENSUS_GUARD_UNAVAILABLE;
+    }
+  }
+  return chosen;
+}
+
+/** Choose within a bounded directory set before applying cooldowns.
+ * Ordinary clients allow one sampled alternative; bridges allow all
+ * eligible members of their existing sample. Ordinary primaries get one turn
+ * per retry episode before the spare; otherwise use attempt age, so long
+ * requests cannot restore primary preference before alternatives get a turn.
+ * A successful consensus restores primary preference without clearing any
+ * attempt deadlines. Selection itself never consumes an attempt. */
+const node_t *
+guards_choose_consensus_guard(circuit_guard_state_t **guard_state_out,
+                              consensus_guard_selection_t *selection_out)
+{
+  guard_selection_t *gs = get_guard_selection_info();
+  const int bridges = gs->type == GS_TYPE_BRIDGE;
+  const int limit = get_n_primary_guards_to_use(GUARD_USAGE_DIRGUARD);
+  const uint64_t now = monotime_coarse_absolute_msec();
+  smartlist_t *candidates = smartlist_new();
+  entry_guard_t *chosen = NULL;
+  bool primaries_are_down = true;
+  *guard_state_out = NULL;
+
+  if (!gs->primary_guards_up_to_date)
+    entry_guards_update_primary(gs);
+  SMARTLIST_FOREACH_BEGIN(gs->primary_entry_guards, entry_guard_t *, guard) {
+    entry_guard_consider_retry(guard);
+    if (guard->is_reachable != GUARD_REACHABLE_NO)
+      primaries_are_down = false;
+    if (!directory_guard_is_available(guard, bridges))
+      continue;
+    if (smartlist_len(candidates) < limit)
+      smartlist_add(candidates, guard);
+  } SMARTLIST_FOREACH_END(guard);
+
+  /* First try the preferred set outside a retry episode. */
+  if (!gs->consensus_retry_in_progress)
+    chosen = consensus_guard_select(candidates, now, selection_out);
+
+  if (!chosen) {
+    /* Cooldowns must not cause ordinary clients to expand the sample. Real
+     * OR failures retain the existing sample-maintenance behavior. */
+    if (bridges || primaries_are_down)
+      entry_guards_expand_sample(gs);
+    if (bridges) {
+      /* All configured bridges are allowed; replace the preferred subset. */
+      smartlist_free(candidates);
+      candidates = directory_guard_candidates(gs);
+    } else {
+      entry_guard_t *spare = gs->consensus_spare ?
+        entry_guard_handle_get(gs->consensus_spare) : NULL;
+      if (!spare || !directory_guard_is_available(spare, 0)) {
+        smartlist_t *alternatives = directory_guard_candidates(gs);
+        spare = NULL;
+        /* Use an unused primary before exposing a sampled alternative.
+         * Choose the slot before checking cooldown or pending state. */
+        SMARTLIST_FOREACH_BEGIN(alternatives, entry_guard_t *, candidate) {
+          if (!smartlist_contains(candidates, candidate)) {
+            spare = candidate;
+            break;
+          }
+        } SMARTLIST_FOREACH_END(candidate);
+        entry_guard_handle_free(gs->consensus_spare);
+        gs->consensus_spare = spare ? entry_guard_handle_new(spare) : NULL;
+        smartlist_free(alternatives);
+      }
+      /* Pin one spare before cooldown/pending checks. Promotion must not
+       * create a new spare slot or duplicate an existing primary. */
+      if (spare && !smartlist_contains(candidates, spare))
+        smartlist_add(candidates, spare);
+    }
+    chosen = consensus_guard_select(candidates, now, selection_out);
+  }
+  smartlist_free(candidates);
+  if (!chosen)
+    return NULL;
+
+  if (!bridges && !chosen->is_primary) {
+    static ratelim_t failover_limit = RATELIM_INIT(60);
+    log_fn_ratelim(&failover_limit, LOG_NOTICE, LD_GUARD,
+                  "%s; trying the bounded sampled alternative for the "
+                  "consensus.", primaries_are_down ?
+                  "All primary guards have failed OR connectivity" :
+                  "Retrying a consensus directory request");
+  }
+  log_info(LD_GUARD, "Selected %s%s for consensus request.",
+           chosen->is_primary ? "primary guard " : "nonprimary guard ",
+           entry_guard_describe(chosen));
+  return directory_guard_selected(chosen, NULL, guard_state_out);
+}
+
+/** Index non-consensus bootstrap documents independently: alternating
+ * certificate and descriptor requests must not keep hitting the same failing
+ * bridge for each document type. */
+static const struct {
+  uint8_t purpose;
+  const char *name;
+} bridge_dir_documents[BRIDGE_DIR_DOCUMENT_COUNT] = {
+  [BRIDGE_DIR_CERTIFICATE] = { DIR_PURPOSE_FETCH_CERTIFICATE, "certificates" },
+  [BRIDGE_DIR_MICRODESC] = { DIR_PURPOSE_FETCH_MICRODESC, "microdescriptors" },
+  [BRIDGE_DIR_SERVERDESC] = { DIR_PURPOSE_FETCH_SERVERDESC,
+                            "server descriptors" },
+  [BRIDGE_DIR_EXTRAINFO] = { DIR_PURPOSE_FETCH_EXTRAINFO, "extrainfo" },
+};
+
+static int
+bridge_dir_attempt_index(uint8_t purpose)
+{
+  for (unsigned i = 0; i < ARRAY_LENGTH(bridge_dir_documents); ++i) {
+    if (bridge_dir_documents[i].purpose == purpose)
+      return i;
+  }
+  return -1;
+}
+
+/** Record a committed directory launch, including synchronous failures.
+ * Hinted bridge requests and bootstrap fallbacks have no selection state:
+ * account for an existing sampled identity without creating state or
+ * confirming a guard.
+ * An expired handle must not redirect attribution to a different guard. */
+void
+entry_guard_note_directory_attempt(circuit_guard_state_t *state,
+                                   const char *directory_identity,
+                                   uint8_t dir_purpose)
+{
+  entry_guard_t *guard = state ? entry_guard_handle_get(state->guard) : NULL;
+  if (!state && directory_identity &&
+      (dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS ||
+       get_options()->UseBridges))
+    guard = get_sampled_guard_with_id(get_guard_selection_info(),
+                                     (const uint8_t *)directory_identity);
+  if (dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS) {
+    if (guard) {
+      guard->in_selection->consensus_retry_in_progress = true;
+      guard->consensus_attempted_in_retry = true;
+      uint64_t interval_msec =
+        (uint64_t)get_options()->TestingConsensusGuardAttemptInterval * 1000;
+      /* With a single configured bridge there is no alternate to rotate to.
+       * This includes Snowflake, whose backend is load balanced. Draw fresh
+       * jitter at launch so clients recovering from an outage do not retry
+       * in lockstep. Keep shorter testing intervals, document backoff, and
+       * the scheduler's in-flight limit unchanged. Count configured bridges,
+       * not reachable ones: failures must not accelerate multi-bridge
+       * retry. */
+      if (guard->in_selection->type == GS_TYPE_BRIDGE &&
+          smartlist_len(bridge_list_get()) == 1 && interval_msec > 60000) {
+        interval_msec = crypto_rand_int_range(30000, 60001);
+      }
+      guard->next_consensus_attempt_msec = monotime_coarse_absolute_msec() +
+        interval_msec;
+      log_info(LD_GUARD, "Starting %"PRIu64"-millisecond consensus attempt "
+               "cooldown for %s.", interval_msec, entry_guard_describe(guard));
+    }
+    return;
+  }
+  static uint64_t attempt_serial;
+  const int idx = bridge_dir_attempt_index(dir_purpose);
+  if (idx < 0)
+    return;
+  if (guard && guard->in_selection->type == GS_TYPE_BRIDGE)
+    guard->last_bridge_dir_attempt[idx] = ++attempt_serial;
+}
+
+/** Distribute each document type's requests across usable configured bridges.
+ * Prefer primary, then confirmed, then sampled order for never-tried bridges
+ * and other ties. This bounds exposure to the configured bridge set and gives
+ * a usable nonprimary a turn even when primaries fail directory requests.
+ * Rotation includes successful requests: attempt ordering provides failover
+ * without classifying document responses as bridge reachability failures.
+ * Keep microdescriptor restrictions and all traffic reachability unchanged. */
+static const node_t *
+guards_choose_bridge_dirguard(guard_selection_t *gs, int idx,
+                             entry_guard_restriction_t *rst,
+                             circuit_guard_state_t **guard_state_out)
+{
+  entry_guard_t *chosen = NULL;
+  *guard_state_out = NULL;
+  if (!gs->primary_guards_up_to_date)
+    entry_guards_update_primary(gs);
+  entry_guards_expand_sample(gs);
+  smartlist_t *candidates = directory_guard_candidates(gs);
+  SMARTLIST_FOREACH_BEGIN(candidates, entry_guard_t *, guard) {
+    if ((!guard->is_primary && guard->is_pending) ||
+        !entry_guard_obeys_restriction(guard, rst))
+      continue;
+    if (!chosen || guard->last_bridge_dir_attempt[idx] <
+                   chosen->last_bridge_dir_attempt[idx])
+      chosen = guard;
+  } SMARTLIST_FOREACH_END(guard);
+  smartlist_free(candidates);
+  if (!chosen) {
+    entry_guard_restriction_free(rst);
+    return NULL;
+  }
+  static ratelim_t selection_limit = RATELIM_INIT(60);
+  log_fn_ratelim(&selection_limit, LOG_INFO, LD_GUARD,
+                "Selected configured bridge %s for %s, "
+                "using the least recently attempted eligible "
+                "bridge for this document type.",
+                entry_guard_describe(chosen), bridge_dir_documents[idx].name);
+  return directory_guard_selected(chosen, rst, guard_state_out);
+}
+
+/** Helper: pick a directory guard appropriate for the document purpose. */
 const node_t *
 guards_choose_dirguard(uint8_t dir_purpose,
                        circuit_guard_state_t **guard_state_out)
 {
+  if (dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS)
+    return guards_choose_consensus_guard(guard_state_out, NULL);
+
   const node_t *r = NULL;
   entry_guard_restriction_t *rst = NULL;
 
@@ -3951,7 +4337,12 @@ guards_choose_dirguard(uint8_t dir_purpose,
     rst = guard_create_dirserver_md_restriction();
   }
 
-  if (entry_guard_pick_for_circuit(get_guard_selection_info(),
+  guard_selection_t *gs = get_guard_selection_info();
+  const int idx = bridge_dir_attempt_index(dir_purpose);
+  if (gs->type == GS_TYPE_BRIDGE && idx >= 0)
+    return guards_choose_bridge_dirguard(gs, idx, rst, guard_state_out);
+
+  if (entry_guard_pick_for_circuit(gs,
                                    GUARD_USAGE_DIRGUARD,
                                    rst,
                                    &r,
@@ -3990,6 +4381,24 @@ guard_selection_get_err_str_if_dir_info_missing(guard_selection_t *gs,
   if (!gs->primary_guards_up_to_date)
     entry_guards_update_primary(gs);
 
+  /* Expired primary grace lets other configured bridges proceed; it does
+   * not make circuits possible without any usable bridge descriptor. */
+  if (gs->type == GS_TYPE_BRIDGE) {
+    /* Directory/circuit selection can still discover newly configured
+     * bridges outside the current sample. Include them in readiness too. */
+    entry_guards_expand_sample(gs);
+    bool have_bridge = false;
+    SMARTLIST_FOREACH_BEGIN(gs->sampled_entry_guards, entry_guard_t *, guard) {
+      if (directory_guard_is_available(guard, 1)) {
+        have_bridge = true;
+        break;
+      }
+    } SMARTLIST_FOREACH_END(guard);
+    if (!have_bridge)
+      return tor_strdup("We have no usable bridge with a descriptor. "
+                        "We will keep trying to fetch bridge descriptors.");
+  }
+
   char *ret_str = NULL;
   int n_missing_descriptors = 0;
   int n_considered = 0;
@@ -4004,6 +4413,8 @@ guard_selection_get_err_str_if_dir_info_missing(guard_selection_t *gs,
   SMARTLIST_FOREACH_BEGIN(gs->primary_entry_guards, entry_guard_t *, guard) {
     entry_guard_consider_retry(guard);
     if (guard->is_reachable == GUARD_REACHABLE_NO)
+      continue;
+    if (entry_guard_bridge_descriptor_wait_is_over(guard))
       continue;
     n_considered++;
     if (!guard_has_descriptor(guard))
@@ -4046,6 +4457,7 @@ guard_selection_free_(guard_selection_t *gs)
   if (!gs) return;
 
   tor_free(gs->name);
+  entry_guard_handle_free(gs->consensus_spare);
 
   if (gs->sampled_entry_guards) {
     SMARTLIST_FOREACH(gs->sampled_entry_guards, entry_guard_t *, e,

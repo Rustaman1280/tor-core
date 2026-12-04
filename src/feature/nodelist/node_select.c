@@ -1140,6 +1140,9 @@ router_pick_trusteddirserver_impl(const smartlist_t *sourcelist,
       int is_overloaded =
           d->fake_status.last_dir_503_at + DIR_503_TIMEOUT > now;
       if (!d->is_running) continue;
+      if ((flags & PDS_EXCLUDE_CONSENSUS_COOLDOWN) &&
+          entry_guard_consensus_is_in_cooldown(d->digest))
+        continue;
       if ((type & d->type) == 0)
         continue;
 

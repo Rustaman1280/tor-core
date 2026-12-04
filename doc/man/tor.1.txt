@@ -3922,6 +3922,16 @@ The following options are used for running a testing Tor network.
     In order for this option to have any effect, **TestingTorNetwork**
     has to be set.
 
+[[TestingConsensusGuardAttemptInterval]] **TestingConsensusGuardAttemptInterval** __N__ **seconds**|**minutes**::
+    Minimum interval between consensus requests through the same guard,
+    including successful requests. Must be positive. Changing this requires
+    **TestingTorNetwork**. Testing networks default to 1 second so clients
+    can refresh short-lived consensuses. For clients with exactly one
+    configured bridge (including Snowflake), intervals above 1 minute are
+    replaced by a fresh random interval of 30–60 seconds per attempt.
+    Download backoff and concurrent-request limits still apply.
+    (Default: 10 minutes)
+
 [[TestingDirConnectionMaxStall]] **TestingDirConnectionMaxStall** __N__ **seconds**|**minutes**::
     Let a directory connection stall this long before expiring it.
     Changing this requires that **TestingTorNetwork** is set. (Default:

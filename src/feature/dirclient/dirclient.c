@@ -35,6 +35,7 @@
 #include "feature/hs/hs_client.h"
 #include "feature/hs/hs_control.h"
 #include "feature/nodelist/authcert.h"
+#include "feature/nodelist/authority_cert_st.h"
 #include "feature/nodelist/describe.h"
 #include "feature/nodelist/dirlist.h"
 #include "feature/nodelist/microdesc.h"
@@ -75,7 +76,7 @@
 static int body_is_plausible(const char *body, size_t body_len, int purpose);
 static void connection_dir_download_routerdesc_failed(dir_connection_t *conn);
 static void connection_dir_bridge_routerdesc_failed(dir_connection_t *conn);
-static void connection_dir_download_cert_failed(
+static int connection_dir_complete_cert_download(
                                dir_connection_t *conn, int status_code);
 static void connection_dir_retry_bridges(smartlist_t *descs);
 static void dir_routerdesc_download_failed(smartlist_t *failed,
@@ -360,9 +361,13 @@ directory_pick_generic_dirserver(dirinfo_type_t type, int pds_flags,
     log_warn(LD_BUG, "Called when we have UseBridges set.");
 
   if (should_use_directory_guards(options)) {
-    const node_t *node = guards_choose_dirguard(dir_purpose, guard_state_out);
-    if (node)
-      rs = node->rs;
+    /* Consensus guards were already tried before the authority selection. */
+    if (dir_purpose != DIR_PURPOSE_FETCH_CONSENSUS) {
+      const node_t *node = guards_choose_dirguard(dir_purpose,
+                                                  guard_state_out);
+      if (node)
+        rs = node->rs;
+    }
   } else {
     /* anybody with a non-zero dirport will do */
     rs = router_pick_directory_server(type, pds_flags);
@@ -374,6 +379,30 @@ directory_pick_generic_dirserver(dirinfo_type_t type, int pds_flags,
   }
 
   return rs;
+}
+
+/** Explain why a consensus request must wait without bypassing its guards.
+ * UNAVAILABLE is different: ordinary clients may use bootstrap directories. */
+static bool
+directory_consensus_guard_deferred(
+                              const consensus_guard_selection_t *selection)
+{
+  if (selection->status == CONSENSUS_GUARD_COOLDOWN) {
+    static ratelim_t cooldown_limit = RATELIM_INIT(60);
+    log_fn_ratelim(&cooldown_limit, LOG_NOTICE, LD_DIR,
+                  "Deferring consensus directory request: eligible guards "
+                  "are cooling down; earliest cooldown expires in %"PRIu64
+                  " seconds.", (selection->retry_after_msec + 999) / 1000);
+    return true;
+  }
+  if (selection->status == CONSENSUS_GUARD_PENDING) {
+    static ratelim_t pending_limit = RATELIM_INIT(60);
+    log_fn_ratelim(&pending_limit, LOG_NOTICE, LD_DIR,
+                  "Deferring consensus directory request: the eligible "
+                  "guard already has a pending attempt.");
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -459,9 +488,10 @@ dir_consensus_request_set_additional_headers(directory_request_t *req,
  * connection purpose <b>dir_purpose</b>, intending to fetch descriptors
  * of purpose <b>router_purpose</b>, and requesting <b>resource</b>.
  * Use <b>pds_flags</b> as arguments to router_pick_directory_server()
- * or router_pick_trusteddirserver().
+ * or router_pick_trusteddirserver(). Distinguish local deferrals from
+ * committed attempts and failure to find any directory route.
  */
-MOCK_IMPL(void,
+MOCK_IMPL(dir_request_launch_status_t,
 directory_get_from_dirserver,(
                             uint8_t dir_purpose,
                             uint8_t router_purpose,
@@ -479,13 +509,39 @@ directory_get_from_dirserver,(
   dirinfo_type_t type = dir_fetch_type(dir_purpose, router_purpose, resource);
 
   if (type == NO_DIRINFO)
-    return;
+    return DIR_REQUEST_DEFERRED;
 
   if (!options->FetchServerDescriptors)
-    return;
+    return DIR_REQUEST_DEFERRED;
+
+  if (!get_via_tor && dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS)
+    pds_flags |= PDS_EXCLUDE_CONSENSUS_COOLDOWN;
 
   circuit_guard_state_t *guard_state = NULL;
-  if (!get_via_tor) {
+  /* Preserve bootstrap's explicit authority backstop even when stale
+   * routerstatuses leave directory guards eligible. If no authority is
+   * available, retain the bounded guard selection and its cooldowns. */
+  if (!get_via_tor && !options->UseBridges &&
+      dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS &&
+      want_authority == DL_WANT_AUTHORITY &&
+      networkstatus_consensus_is_bootstrapping(approx_time()))
+    rs = router_pick_trusteddirserver(type, pds_flags);
+
+  /* Select ordinary consensus guards once. Only exhaustion permits generic
+   * fallbacks: cooldowns and pending attempts must not expand exposure. */
+  if (!rs && !get_via_tor && !options->UseBridges &&
+      dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS &&
+      should_use_directory_guards(options) &&
+      !dirclient_fetches_from_authorities(options)) {
+    consensus_guard_selection_t selection;
+    const node_t *node = guards_choose_consensus_guard(&guard_state,
+                                                      &selection);
+    if (directory_consensus_guard_deferred(&selection))
+      return DIR_REQUEST_DEFERRED;
+    if (node)
+      rs = node->rs;
+  }
+  if (!get_via_tor && !rs) {
     if (options->UseBridges && !(type & BRIDGE_DIRINFO)) {
       /* We want to ask a running bridge for which we have a descriptor.
        *
@@ -493,7 +549,12 @@ directory_get_from_dirserver,(
        * sort of dir fetch we'll be doing, so it won't return a bridge
        * that can't answer our question.
        */
-      const node_t *node = guards_choose_dirguard(dir_purpose, &guard_state);
+      consensus_guard_selection_t selection = {
+        .status = CONSENSUS_GUARD_UNAVAILABLE
+      };
+      const node_t *node = dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS ?
+        guards_choose_consensus_guard(&guard_state, &selection) :
+        guards_choose_dirguard(dir_purpose, &guard_state);
       if (node && node->ri) {
         /* every bridge has a routerinfo. */
         routerinfo_t *ri = node->ri;
@@ -513,15 +574,20 @@ directory_get_from_dirserver,(
         directory_request_set_guard_state(req, guard_state);
         directory_initiate_request(req);
         directory_request_free(req);
+        return DIR_REQUEST_ATTEMPTED;
       } else {
         if (guard_state) {
           entry_guard_cancel(&guard_state);
         }
-        log_notice(LD_DIR, "Ignoring directory request, since no bridge "
-                           "nodes are available yet.");
+        if (!directory_consensus_guard_deferred(&selection)) {
+          static ratelim_t unavailable_limit = RATELIM_INIT(60);
+          log_fn_ratelim(&unavailable_limit, LOG_NOTICE, LD_DIR,
+                        "Deferring directory request: no eligible bridge "
+                        "with a descriptor was selected.");
+        }
       }
 
-      return;
+      return DIR_REQUEST_DEFERRED;
     } else {
       if (prefer_authority || (type & BRIDGE_DIRINFO)) {
         /* only ask authdirservers, and don't ask myself */
@@ -541,19 +607,18 @@ directory_get_from_dirserver,(
           if (rs) {
             log_debug(LD_DIR, "Deferring serverdesc fetch: all authorities "
                       "are in use.");
-            return;
+            return DIR_REQUEST_DEFERRED;
           }
         }
         if (rs == NULL && require_authority) {
           log_info(LD_DIR, "No authorities were available for %s: will try "
                    "later.", dir_conn_purpose_to_string(dir_purpose));
-          return;
+          return DIR_REQUEST_DEFERRED;
         }
       }
       if (!rs && !(type & BRIDGE_DIRINFO)) {
         rs = directory_pick_generic_dirserver(type, pds_flags,
-                                              dir_purpose,
-                                              &guard_state);
+                                              dir_purpose, &guard_state);
         if (!rs)
           get_via_tor = 1; /* last resort: try routing it via Tor */
       }
@@ -583,6 +648,7 @@ directory_get_from_dirserver,(
       directory_request_set_guard_state(req, guard_state);
     directory_initiate_request(req);
     directory_request_free(req);
+    return DIR_REQUEST_ATTEMPTED;
   } else {
     log_notice(LD_DIR,
                "While fetching directory info, "
@@ -593,6 +659,7 @@ directory_get_from_dirserver,(
       directory_all_unreachable(time(NULL));
     }
   }
+  return DIR_REQUEST_UNAVAILABLE;
 }
 
 /** As directory_get_from_dirserver, but initiates a request to <i>every</i>
@@ -721,6 +788,29 @@ directory_choose_address_routerstatus(const routerstatus_t *status,
   return 0;
 }
 
+/** Explain bridge document failover without treating it as an OR failure.
+ * Call before response handling releases the request's guard state. */
+static void
+log_bridge_directory_failure(dir_connection_t *conn)
+{
+  if (get_options()->UseBridges &&
+      (conn->guard_state || conn->bridge_dir_request) &&
+      conn->router_purpose != ROUTER_PURPOSE_BRIDGE &&
+      (conn->base_.purpose == DIR_PURPOSE_FETCH_CERTIFICATE ||
+       conn->base_.purpose == DIR_PURPOSE_FETCH_MICRODESC ||
+       conn->base_.purpose == DIR_PURPOSE_FETCH_SERVERDESC ||
+       conn->base_.purpose == DIR_PURPOSE_FETCH_EXTRAINFO)) {
+    static ratelim_t failure_limit = RATELIM_INIT(60);
+    log_fn_ratelim(&failure_limit, LOG_NOTICE, LD_DIR,
+                  "Bridge directory request to %s for %s did not complete "
+                  "successfully. Subsequent attempts will give other eligible "
+                  "configured bridges "
+                  "a turn, without marking this bridge down for traffic.",
+                  safe_str_client(connection_describe_peer(TO_CONN(conn))),
+                  dir_conn_purpose_to_string(conn->base_.purpose));
+  }
+}
+
 /** Called when we are unable to complete the client's request to a directory
  * server due to a network error: Mark the router as down and try again if
  * possible.
@@ -728,6 +818,7 @@ directory_choose_address_routerstatus(const routerstatus_t *status,
 void
 connection_dir_client_request_failed(dir_connection_t *conn)
 {
+  log_bridge_directory_failure(conn);
   if (!entry_list_is_constrained(get_options()))
     /* We must not set a directory to non-running for HS purposes else we end
      * up flagging nodes from the hashring has unusable. It doesn't have direct
@@ -760,7 +851,7 @@ connection_dir_client_request_failed(dir_connection_t *conn)
     log_info(LD_DIR, "Giving up on certificate fetch from directory server "
              "at %s; retrying",
              connection_describe_peer(TO_CONN(conn)));
-    connection_dir_download_cert_failed(conn, 0);
+    connection_dir_complete_cert_download(conn, 0);
   } else if (conn->base_.purpose == DIR_PURPOSE_FETCH_DETACHED_SIGNATURES) {
     log_info(LD_DIR, "Giving up downloading detached signatures from %s",
              connection_describe_peer(TO_CONN(conn)));
@@ -843,50 +934,72 @@ connection_dir_bridge_routerdesc_failed(dir_connection_t *conn)
   smartlist_free(which);
 }
 
-/** Called when an attempt to fetch a certificate fails. */
-static void
-connection_dir_download_cert_failed(dir_connection_t *conn, int status)
+/** Inspect requested certificates without changing their retry schedules.
+ * Return owned fp_pair_t entries for missing or expired certificates (or all
+ * requested certificates for an HTTP error). For fp/ requests, only the
+ * identity field is used. */
+static smartlist_t *
+connection_dir_get_unfulfilled_certs(const dir_connection_t *conn, int status,
+                                    time_t now, bool by_pair)
 {
-  const char *fp_pfx = "fp/";
-  const char *fpsk_pfx = "fp-sk/";
-  smartlist_t *failed;
-  tor_assert(conn->base_.purpose == DIR_PURPOSE_FETCH_CERTIFICATE);
-
+  smartlist_t *requested = smartlist_new();
   if (!conn->requested_resource)
-    return;
-  failed = smartlist_new();
-  /*
-   * We have two cases download by fingerprint (resource starts
-   * with "fp/") or download by fingerprint/signing key pair
-   * (resource starts with "fp-sk/").
-   */
-  if (!strcmpstart(conn->requested_resource, fp_pfx)) {
-    /* Download by fingerprint case */
-    dir_split_resource_into_fingerprints(conn->requested_resource +
-                                         strlen(fp_pfx),
-                                         failed, NULL, DSR_HEX);
-    SMARTLIST_FOREACH_BEGIN(failed, char *, cp) {
-      /* Null signing key digest indicates download by fp only */
-      authority_cert_dl_failed(cp, NULL, status);
-      tor_free(cp);
-    } SMARTLIST_FOREACH_END(cp);
-  } else if (!strcmpstart(conn->requested_resource, fpsk_pfx)) {
-    /* Download by (fp,sk) pairs */
+    return requested;
+
+  if (by_pair) {
     dir_split_resource_into_fingerprint_pairs(conn->requested_resource +
-                                              strlen(fpsk_pfx), failed);
-    SMARTLIST_FOREACH_BEGIN(failed, fp_pair_t *, cp) {
-      authority_cert_dl_failed(cp->first, cp->second, status);
-      tor_free(cp);
-    } SMARTLIST_FOREACH_END(cp);
+                                              strlen("fp-sk/"), requested);
+  } else if (!strcmpstart(conn->requested_resource, "fp/")) {
+    smartlist_t *ids = smartlist_new();
+    dir_split_resource_into_fingerprints(conn->requested_resource +
+                                         strlen("fp/"), ids, NULL, DSR_HEX);
+    SMARTLIST_FOREACH_BEGIN(ids, char *, id) {
+      fp_pair_t *pair = tor_malloc_zero(sizeof(*pair));
+      memcpy(pair->first, id, DIGEST_LEN);
+      smartlist_add(requested, pair);
+      tor_free(id);
+    } SMARTLIST_FOREACH_END(id);
+    smartlist_free(ids);
   } else {
-    log_warn(LD_DIR,
-             "Don't know what to do with failure for cert fetch %s",
+    log_warn(LD_DIR, "Don't know what to do with failure for cert fetch %s",
              conn->requested_resource);
   }
 
-  smartlist_free(failed);
+  if (status == 200) {
+    SMARTLIST_FOREACH_BEGIN(requested, fp_pair_t *, pair) {
+      const authority_cert_t *cert = by_pair ?
+        authority_cert_get_by_digests(pair->first, pair->second) :
+        authority_cert_get_newest_by_id(pair->first);
+      if (cert && cert->expires > now) {
+        SMARTLIST_DEL_CURRENT(requested, pair);
+        tor_free(pair);
+      }
+    } SMARTLIST_FOREACH_END(pair);
+  }
+  return requested;
+}
 
-  update_certificate_downloads(time(NULL));
+/** Account once for each unfulfilled certificate request, after parsing has
+ * finished. Return the number of unfulfilled requests. */
+static int
+connection_dir_complete_cert_download(dir_connection_t *conn, int status)
+{
+  const time_t now = approx_time();
+  const bool by_pair = conn->requested_resource &&
+    !strcmpstart(conn->requested_resource, "fp-sk/");
+  tor_assert(conn->base_.purpose == DIR_PURPOSE_FETCH_CERTIFICATE);
+  smartlist_t *failed =
+    connection_dir_get_unfulfilled_certs(conn, status, now, by_pair);
+  const int n_failed = smartlist_len(failed);
+  SMARTLIST_FOREACH_BEGIN(failed, fp_pair_t *, pair) {
+    authority_cert_dl_failed(pair->first, by_pair ? pair->second : NULL,
+                             status);
+    tor_free(pair);
+  } SMARTLIST_FOREACH_END(pair);
+  smartlist_free(failed);
+  if (n_failed)
+    update_certificate_downloads(now);
+  return n_failed;
 }
 
 /** Evaluate the situation and decide if we should use an encrypted
@@ -981,6 +1094,8 @@ directory_request_free_(directory_request_t *req)
 {
   if (req == NULL)
     return;
+  if (req->guard_state)
+    entry_guard_cancel(&req->guard_state);
   config_free_lines(req->additional_headers);
   tor_free(req);
 }
@@ -1125,13 +1240,13 @@ directory_request_fetch_set_hs_ident(directory_request_t *req,
   }
   req->hs_ident = ident;
 }
-/** Set a static circuit_guard_state_t object to affliate with the request in
- * <b>req</b>.  This object will receive notification when the attempt to
- * connect to the guard either succeeds or fails. */
+/** Transfer ownership of <b>state</b> to <b>req</b>. The request cancels an
+ * unused selection when freed, or transfers it to the directory connection. */
 void
 directory_request_set_guard_state(directory_request_t *req,
                                   circuit_guard_state_t *state)
 {
+  tor_assert(!req->guard_state);
   req->guard_state = state;
 }
 
@@ -1258,15 +1373,36 @@ directory_request_set_dir_from_routerstatus(directory_request_t *req)
  * Launch the provided directory request, configured in <b>request</b>.
  * After this function is called, you can free <b>request</b>.
  */
-MOCK_IMPL(void,
-directory_initiate_request,(directory_request_t *request))
+void
+directory_initiate_request(directory_request_t *request)
 {
   tor_assert(request);
+  request->bridge_dir_request = false;
+  if (request->indirection == DIRIND_ONEHOP &&
+      request->router_purpose != ROUTER_PURPOSE_BRIDGE) {
+    const char *identity = request->routerstatus ?
+      request->routerstatus->identity_digest : request->digest;
+    const node_t *node = get_options()->UseBridges ?
+      node_get_by_id(identity) : NULL;
+    request->bridge_dir_request = node && node_is_a_configured_bridge(node);
+    entry_guard_note_directory_attempt(request->guard_state,
+        (request->bridge_dir_request ||
+         request->dir_purpose == DIR_PURPOSE_FETCH_CONSENSUS) ?
+          identity : NULL,
+        request->dir_purpose);
+  }
+  directory_initiate_request_impl(request);
+}
+
+/** Transport boundary, after launch accounting has been committed. */
+MOCK_IMPL(STATIC void,
+directory_initiate_request_impl,(directory_request_t *request))
+{
   if (request->routerstatus) {
     tor_assert_nonfatal(
                ! directory_request_dir_contact_info_specified(request));
     if (directory_request_set_dir_from_routerstatus(request) < 0) {
-      return; // or here XXXX
+      return; /* The request still owns its unused guard selection. */
     }
   }
 
@@ -1278,7 +1414,6 @@ directory_initiate_request,(directory_request_t *request))
   const dir_indirection_t indirection = request->indirection;
   const char *resource = request->resource;
   const hs_ident_dir_conn_t *hs_ident = request->hs_ident;
-  circuit_guard_state_t *guard_state = request->guard_state;
 
   tor_assert(or_addr_port->port || dir_addr_port->port);
   tor_assert(digest);
@@ -1352,6 +1487,7 @@ directory_initiate_request,(directory_request_t *request))
 
   conn->base_.purpose = dir_purpose;
   conn->router_purpose = router_purpose;
+  conn->bridge_dir_request = request->bridge_dir_request;
 
   /* give it an initial state */
   conn->base_.state = DIR_CONN_STATE_CONNECTING;
@@ -1373,8 +1509,8 @@ directory_initiate_request,(directory_request_t *request))
     }
 
     // In this case we should not have picked a directory guard.
-    if (BUG(guard_state)) {
-      entry_guard_cancel(&guard_state);
+    if (BUG(request->guard_state)) {
+      entry_guard_cancel(&request->guard_state);
     }
 
     // XXXX This is the case where we replace.
@@ -1416,11 +1552,12 @@ directory_initiate_request,(directory_request_t *request))
 
     // In this case we should not have a directory guard; we'll
     // get a regular guard later when we build the circuit.
-    if (BUG(anonymized_connection && guard_state)) {
-      entry_guard_cancel(&guard_state);
+    if (BUG(anonymized_connection && request->guard_state)) {
+      entry_guard_cancel(&request->guard_state);
     }
 
-    conn->guard_state = guard_state;
+    conn->guard_state = request->guard_state;
+    request->guard_state = NULL;
 
     /* make an AP connection
      * populate it and add it at the right state
@@ -2104,14 +2241,9 @@ connection_dir_client_reached_eof(dir_connection_t *conn)
             compression);
 
   if (conn->guard_state) {
-    /* we count the connection as successful once we can read from it.  We do
-     * not, however, delay use of the circuit here, since it's just for a
-     * one-hop directory request. */
-    /* XXXXprop271 note that this will not do the right thing for other
-     * waiting circuits that would be triggered by this circuit becoming
-     * complete/usable. But that's ok, I think.
-     */
-    entry_guard_succeeded(&conn->guard_state);
+    /* A directory response proves connectivity, not suitability as a traffic
+     * guard. Do not confirm or promote a sampled directory alternative. */
+    entry_guard_dir_succeeded(conn->guard_state);
     circuit_guard_state_free(conn->guard_state);
     conn->guard_state = NULL;
   }
@@ -2224,6 +2356,10 @@ connection_dir_client_reached_eof(dir_connection_t *conn)
   }
 
  done:
+  /* Fatal responses are reported by failed-request cleanup. Handled HTTP
+   * errors finish normally, so report those here. */
+  if (rv == 0 && status_code != 200)
+    log_bridge_directory_failure(conn);
   tor_free(body);
   tor_free(headers);
   tor_free(reason);
@@ -2370,43 +2506,40 @@ handle_response_fetch_certificate(dir_connection_t *conn,
              status_code, escaped(reason),
              connection_describe_peer(TO_CONN(conn)),
              conn->requested_resource);
-    connection_dir_download_cert_failed(conn, status_code);
-    return -1;
+    connection_dir_complete_cert_download(conn, status_code);
+    /* This HTTP failure is fully accounted for. Finish the connection so
+     * close-time transport failure handling does not advance backoff again. */
+    return 0;
   }
   log_info(LD_DIR,"Received authority certificates (body size %d) from "
            "server %s",
            (int)body_len, connection_describe_peer(TO_CONN(conn)));
 
-  /*
-   * Tell trusted_dirs_load_certs_from_string() whether it was by fp
-   * or fp-sk pair.
-   */
-  int src_code = -1;
-  if (!strcmpstart(conn->requested_resource, "fp/")) {
-    src_code = TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_DIGEST;
-  } else if (!strcmpstart(conn->requested_resource, "fp-sk/")) {
-    src_code = TRUSTED_DIRS_CERTS_SRC_DL_BY_ID_SK_DIGEST;
-  }
-
-  if (src_code != -1) {
-    if (trusted_dirs_load_certs_from_string(body, src_code, 1,
-                                            conn->identity_digest)<0) {
-      log_warn(LD_DIR, "Unable to parse fetched certificates");
-      /* if we fetched more than one and only some failed, the successful
-       * ones got flushed to disk so it's safe to call this on them */
-      connection_dir_download_cert_failed(conn, status_code);
-    } else {
-      time_t now = approx_time();
-      directory_info_has_arrived(now, 0, 0);
-      log_info(LD_DIR, "Successfully loaded certificates from fetch.");
-    }
-  } else {
+  bool incomplete = false;
+  if (strcmpstart(conn->requested_resource, "fp/") &&
+      strcmpstart(conn->requested_resource, "fp-sk/")) {
     log_warn(LD_DIR,
              "Couldn't figure out what to do with fetched certificates for "
-             "unknown resource %s",
-             conn->requested_resource);
-    connection_dir_download_cert_failed(conn, status_code);
+             "unknown resource %s", conn->requested_resource);
+    incomplete = true;
+  } else if (trusted_dirs_load_certs_from_string(body,
+                                  TRUSTED_DIRS_CERTS_SRC_DOWNLOAD, 1,
+                                                conn->identity_digest) < 0) {
+    log_warn(LD_DIR, "Unable to parse fetched certificates");
+    incomplete = true;
   }
+
+  /* Parsing an empty, unrelated, or partial certificate set is not enough:
+   * check that each requested certificate is now available and unexpired. */
+  if (connection_dir_complete_cert_download(conn, status_code))
+    incomplete = true;
+  if (incomplete) {
+    log_bridge_directory_failure(conn);
+  } else {
+    directory_info_has_arrived(approx_time(), 0, 0);
+    log_info(LD_DIR, "Successfully loaded certificates from fetch.");
+  }
+
   return 0;
 }
 
@@ -2572,6 +2705,7 @@ handle_response_fetch_desc(dir_connection_t *conn,
              was_ei ? "extra-info documents" : "router descriptors",
              connection_describe_peer(TO_CONN(conn)));
     if (smartlist_len(which)) {
+      log_bridge_directory_failure(conn);
       dir_routerdesc_download_failed(which, status_code,
                                      conn->router_purpose,
                                      was_ei, descriptor_digests);
@@ -2628,6 +2762,7 @@ handle_response_fetch_microdesc(dir_connection_t *conn,
                                   now, which);
     if (smartlist_len(which)) {
       /* Mark remaining ones as failed. */
+      log_bridge_directory_failure(conn);
       dir_microdesc_download_failed(which, status_code, conn->identity_digest);
     }
     if (mds && smartlist_len(mds)) {

@@ -1,0 +1,5 @@
+  o Minor bugfixes (relay, reachability):
+    - When an ORPort reachability test comes back over a connection that we
+      opened ourselves, launch another test instead of waiting for new
+      directory information. Cap this to a maximum number of 8 tries.
+      Fixes bug 41480; bugfix on 0.3.0.1-alpha.

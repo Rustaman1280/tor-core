@@ -12,6 +12,18 @@
 #ifndef TOR_SELFTEST_H
 #define TOR_SELFTEST_H
 
+struct origin_circuit_t;
+
+/** True iff the origin circuit <b>circ</b> is a self-testing circuit: a
+ * testing circuit whose last hop is ourselves, matched by Ed25519 identity.
+ *
+ * Not every testing circuit is one: a relay that doesn't know its address
+ * builds a testing circuit to a directory authority to learn it. */
+#define CIRCUIT_IS_SELFTEST(circ)                                   \
+  ((circ)->base_.purpose == CIRCUIT_PURPOSE_TESTING &&              \
+   router_ed25519_id_is_me(                                         \
+     &(circ)->build_state->chosen_exit->ed_identity))
+
 #ifdef HAVE_MODULE_RELAY
 
 struct or_options_t;
@@ -21,12 +33,14 @@ int router_orport_seems_reachable(
                                          const struct or_options_t *options,
                                          int family);
 
-void router_do_reachability_checks(void);
+void selftest_launch(struct origin_circuit_t *circ);
 void router_perform_bandwidth_test(int num_circs, time_t now);
 
 void router_orport_found_reachable(int family);
 
 void router_reset_reachability(void);
+
+bool selftest_has_succeeded(const struct origin_circuit_t *circ);
 
 #else /* !defined(HAVE_MODULE_RELAY) */
 
@@ -38,8 +52,9 @@ void router_reset_reachability(void);
   ((void)(opts), 0)
 
 static inline void
-router_do_reachability_checks(void)
+selftest_launch(struct origin_circuit_t *circ)
 {
+  (void)circ;
   tor_assert_nonfatal_unreached();
 }
 static inline void
@@ -63,6 +78,9 @@ inform_testing_reachability(const tor_addr_t *addr, uint16_t port)
 
 #define router_reset_reachability() \
   STMT_NIL
+
+#define selftest_has_succeeded(circ) \
+  ((void)(circ), true)
 
 #endif /* defined(HAVE_MODULE_RELAY) */
 

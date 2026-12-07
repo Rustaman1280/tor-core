@@ -1995,30 +1995,6 @@ if test "$tor_cv_dbl0_is_zero" != "no"; then
             [Define to 1 iff memset(0) sets doubles to 0.0])
 fi
 
-# And what happens when we malloc zero?
-AC_CACHE_CHECK([whether we can malloc(0) safely.], tor_cv_malloc_zero_works,
-[AC_RUN_IFELSE([AC_LANG_SOURCE(
-[[#include <stdlib.h>
-#include <string.h>
-#include <stdio.h>
-#ifdef HAVE_STDDEF_H
-#include <stddef.h>
-#endif
-int main (void) { return malloc(0)?0:1; }]])],
-       [tor_cv_malloc_zero_works=yes],
-       [tor_cv_malloc_zero_works=no],
-       [tor_cv_malloc_zero_works=cross])])
-
-if test "$tor_cv_malloc_zero_works" = "cross"; then
-  # Cross-compiling; let's hope that the target isn't raving mad.
-  AC_MSG_NOTICE([Cross-compiling: we'll assume that we need to check malloc() arguments for 0.])
-fi
-
-if test "$tor_cv_malloc_zero_works" = "yes"; then
-  AC_DEFINE([MALLOC_ZERO_WORKS], 1,
-            [Define to 1 iff malloc(0) returns a pointer])
-fi
-
 # whether we seem to be in a 2s-complement world.
 AC_CACHE_CHECK([whether we are using 2s-complement arithmetic], tor_cv_twos_complement,
 [AC_RUN_IFELSE([AC_LANG_SOURCE(
@@ -2075,6 +2051,8 @@ if test "$tor_cv_uint8_uchar" = "no"; then
   AC_MSG_ERROR([We assume that uint8_t is the same type as unsigned char, but your compiler disagrees.])
 fi
 
+TOR_MALLOC_LIBS=
+
 AC_ARG_WITH(tcmalloc,
 AS_HELP_STRING(--with-tcmalloc, [use tcmalloc memory allocation library. Deprecated; see --with-malloc]))
 
@@ -2091,7 +2069,7 @@ if test "x$with_tcmalloc" = "xyes"; then
 fi
 
 AC_ARG_WITH(malloc,
-   AS_HELP_STRING([--with-malloc=[system,jemalloc,tcmalloc,openbsd]],
+   AS_HELP_STRING([--with-malloc=[system,jemalloc,tcmalloc,openbsd,mimalloc]],
                   [select special malloc implementation [system]]),
    [ malloc="$with_malloc" ], [ malloc="$default_malloc" ])
 
@@ -2106,8 +2084,8 @@ AS_CASE([$malloc],
           AC_MSG_ERROR([Unable to find tcmalloc requested by --with-malloc, $pkg_config_user_action, or set TCMALLOC_CFLAGS and TCMALLOC_LIBS.])
       fi
 
-      CFLAGS="$CFLAGS $TCMALLOC_CFLAGS"
-      LIBS="$TCMALLOC_LIBS $LIBS"
+      CFLAGS="$CFLAGS $TCMALLOC_CFLAGS -DTOR_WITH_TCMALLOC=1"
+      TOR_MALLOC_LIBS="$TCMALLOC_LIBS"
   ],
 
   [jemalloc], [
@@ -2120,8 +2098,37 @@ AS_CASE([$malloc],
           AC_MSG_ERROR([Unable to find jemalloc requested by --with-malloc, $pkg_config_user_action, or set JEMALLOC_CFLAGS and JEMALLOC_LIBS.])
       fi
 
-      CFLAGS="$CFLAGS $JEMALLOC_CFLAGS"
-      LIBS="$JEMALLOC_LIBS $LIBS"
+      CFLAGS="$CFLAGS $JEMALLOC_CFLAGS -DTOR_WITH_JEMALLOC=1"
+      TOR_MALLOC_LIBS="$JEMALLOC_LIBS"
+      using_custom_malloc=yes
+  ],
+
+  [mimalloc], [
+      PKG_CHECK_MODULES([MIMALLOC], [mimalloc],
+      have_mimalloc=yes,
+      have_mimalloc=no)
+
+      if test "x$have_mimalloc" = "xyes" ; then
+          CFLAGS="$CFLAGS $MIMALLOC_CFLAGS -DTOR_WITH_MIMALLOC=1"
+          TOR_MALLOC_LIBS="$MIMALLOC_LIBS"
+      else
+          ## try to detect manually
+          AC_MSG_WARN([Unable to find mimalloc requested by --with-malloc, $pkg_config_user_action, or set MIMALLOC_CFLAGS and MIMALLOC_LIBS.])
+
+          AC_CHECK_HEADERS(mimalloc.h)
+          if test "x$ac_cv_header_mimalloc_h" = "xyes"; then
+            CFLAGS="$CFLAGS -DTOR_WITH_MIMALLOC=1"
+
+            save_LIBS="$LIBS"
+            AC_SEARCH_LIBS(mi_malloc, [mimalloc], , AC_MSG_ERROR("libmalloc is installed but linking it failed while searching for mi_malloc"))
+            if test "$ac_cv_search_mi_malloc" != "none required"; then
+                TOR_MALLOC_LIBS="$ac_cv_search_mi_malloc"
+            fi
+            LIBS="$save_LIBS"
+          else
+            AC_MSG_ERROR([Unable to find mimalloc requested by --with-malloc.])
+          fi
+      fi
       using_custom_malloc=yes
   ],
 
@@ -2138,6 +2145,12 @@ AS_CASE([$malloc],
   [AC_MSG_ERROR([--with-malloc=`$with_malloc' not supported, see --help])
 ])
 
+if test -n "$TOR_MALLOC_LIBS"; then
+  LIBS="$TOR_MALLOC_LIBS $LIBS"
+fi
+
+AC_SUBST(TOR_MALLOC_LIBS)
+
 AM_CONDITIONAL(USE_OPENBSD_MALLOC, test "x$enable_openbsd_malloc" = "xyes")
 
 if test "$malloc" != "system"; then
@@ -2147,6 +2160,39 @@ fi
 if test "$using_custom_malloc" = "yes"; then
   # Tell the C compiler not to use the system allocator functions.
   TOR_CHECK_CFLAGS([-fno-builtin-malloc -fno-builtin-realloc -fno-builtin-calloc -fno-builtin-free])
+fi
+
+# And what happens when we malloc zero?
+AC_CACHE_CHECK([whether we can malloc(0) safely.], tor_cv_malloc_zero_works,
+[AC_RUN_IFELSE([AC_LANG_SOURCE(
+[[#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#ifdef HAVE_STDDEF_H
+#include <stddef.h>
+#endif
+#ifdef TOR_WITH_TCMALLOC
+#include <gperftools/tcmalloc.h>
+#endif
+#ifdef TOR_WITH_JEMALLOC
+#include <jemalloc/jemalloc.h>
+#endif
+#ifdef TOR_WITH_MIMALLOC
+#include <mimalloc.h>
+#endif
+int main (void) { return malloc(0)?0:1; }]])],
+       [tor_cv_malloc_zero_works=yes],
+       [tor_cv_malloc_zero_works=no],
+       [tor_cv_malloc_zero_works=cross])])
+
+if test "$tor_cv_malloc_zero_works" = "cross"; then
+  # Cross-compiling; let's hope that the target isn't raving mad.
+  AC_MSG_NOTICE([Cross-compiling: we'll assume that we need to check malloc() arguments for 0.])
+fi
+
+if test "$tor_cv_malloc_zero_works" = "yes"; then
+  AC_DEFINE([MALLOC_ZERO_WORKS], 1,
+            [Define to 1 iff malloc(0) returns a pointer])
 fi
 
 # By default, we're going to assume we don't have mlockall()

@@ -1,0 +1,5 @@
+  o Removed features:
+    - Remove the ExtendByEd25519ID torrc option and consensus parameter.
+      We now always include the Ed25519 identity of the target relay in
+      EXTEND2 messages when we know it. The option is now obsolete: tor
+      warns about it and ignores it. Closes ticket 41481.

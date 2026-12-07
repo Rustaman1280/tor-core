@@ -617,19 +617,7 @@ test_cfmt_extend_cells(void *arg)
   memcpy(ec.ed_pubkey.pubkey,
          "brownshoesdontmakeit/brownshoesd", 32);
 
-  /* As before, since we aren't extending by ed25519. */
-  get_options_mutable()->ExtendByEd25519ID = 0;
-  tt_int_op(0, OP_EQ, extend_cell_format(&p2_cmd, &p2_len, p2, &ec));
-  tt_int_op(p2_len, OP_EQ, 89+99-34);
-  test_memeq_hex(p2,
-                 "03"
-                 "000612F40001F0F1"
-                 "0214616e7468726f706f6d6f727068697a6174696f6e"
-                 "011220020000000000000000000000f0c51e1112"
-                 "01050063");
-
-  /* Now try with the ed25519 ID. */
-  get_options_mutable()->ExtendByEd25519ID = 1;
+  /* The ed25519 ID is now included. */
   tt_int_op(0, OP_EQ, extend_cell_format(&p2_cmd, &p2_len, p2, &ec));
   tt_int_op(p2_len, OP_EQ, 89+99);
   test_memeq_hex(p2,

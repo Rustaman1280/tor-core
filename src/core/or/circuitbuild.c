@@ -1210,8 +1210,8 @@ circuit_send_intermediate_onion_skin(origin_circuit_t *circ,
     return - END_CIRC_REASON_INTERNAL;
   }
   memcpy(ec.node_id, hop->extend_info->identity_digest, DIGEST_LEN);
-  /* Set the ED25519 identity too -- it will only get included
-   * in the extend2 cell if we're configured to use it, though. */
+  /* Set the ED25519 identity too -- it gets included in the extend2 cell
+   * whenever we know it. */
   ed25519_pubkey_copy(&ec.ed_pubkey, &hop->extend_info->ed_identity);
 
   len = onion_skin_create(ec.create_cell.handshake_type,

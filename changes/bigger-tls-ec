@@ -1,0 +1,7 @@
+  o Minor features (security):
+    - When negotiating TLS key exchange algorithms, avoid ones that depend on
+      on 256-bit elliptic curve.  Instead we prefer (in this order):
+      hybrid X25519MLKEM768, hybrid P256MLKEM768, X448, P384,
+      and 256-bit EC only as a last resort.
+      We no longer negotiate P224 at all.
+      Closes ticket 41518.

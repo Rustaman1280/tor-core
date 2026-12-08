@@ -2,12 +2,17 @@
 /* See LICENSE for licensing information */
 
 #define CONFIG_PRIVATE
+#define METRICS_STORE_ENTRY_PRIVATE
 
 #include "orconfig.h"
 #include "core/or/or.h"
 #include "app/config/config.h"
 #include "lib/err/torerr.h"
 #include "lib/log/log.h"
+#include "lib/log/log_sys.h"
+#include "lib/log/util_bug.h"
+#include "lib/metrics/metrics_store.h"
+#include "lib/subsys/subsys.h"
 #include "test/test.h"
 
 #ifdef HAVE_UNISTD_H
@@ -181,9 +186,191 @@ test_ratelim(void *arg)
   tor_free(msg);
 }
 
+typedef struct {
+  uint64_t foo_count;
+  uint64_t bar_count;
+  int entry_count;
+} bug_tracking_ctx_t;
+
+static void
+collect_bug_count(const bug_count_t *data, void *const arg)
+{
+  bug_tracking_ctx_t *ctx = arg;
+  ctx->entry_count++;
+  if (!strcmp(data->func, "foo")) {
+    ctx->foo_count = data->count;
+  } else if (!strcmp(data->func, "bar")) {
+    ctx->bar_count = data->count;
+  }
+}
+
+static void
+test_bug_tracking(void *arg)
+{
+  (void)arg;
+  size_t total_before = tor_bug_get_count();
+
+  /* Manually increment bug counts for fake functions */
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("bar");
+
+  /* Check global total */
+  size_t total_after = tor_bug_get_count();
+  tt_int_op(total_after, OP_EQ, total_before + 3);
+
+  /* Check per-function counts */
+  bug_tracking_ctx_t ctx = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx);
+  tt_int_op(ctx.entry_count, OP_GE, 2);
+  tt_u64_op(ctx.foo_count, OP_EQ, 2);
+  tt_u64_op(ctx.bar_count, OP_EQ, 1);
+
+  /* Verify cleanup logic */
+  tor_bug_free_counter();
+  bug_tracking_ctx_t ctx_after = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx_after);
+  tt_int_op(ctx_after.entry_count, OP_EQ, 0);
+
+ done:
+  ;
+}
+
+static void
+test_bug_reset_counter(void *arg)
+{
+  (void)arg;
+
+  size_t total_before = tor_bug_get_count();
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("bar");
+
+  /* Verify expected state before reset */
+  tt_int_op(tor_bug_get_count(), OP_EQ, total_before + 3);
+  bug_tracking_ctx_t ctx_before = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx_before);
+  tt_int_op(ctx_before.entry_count, OP_EQ, 2);
+  tt_u64_op(ctx_before.foo_count, OP_EQ, 2);
+  tt_u64_op(ctx_before.bar_count, OP_EQ, 1);
+
+  tor_bug_reset_counter();
+
+  /* Verify atomic was zeroed */
+  tt_int_op(tor_bug_get_count(), OP_EQ, 0);
+
+  /* Verify entries were cleared */
+  bug_tracking_ctx_t ctx = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx);
+  tt_int_op(ctx.entry_count, OP_EQ, 0);
+
+  /* Verify tracking continues after reset */
+  tor_bug_increment_count_("foo");
+  tt_int_op(tor_bug_get_count(), OP_EQ, 1);
+  bug_tracking_ctx_t ctx_after = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx_after);
+  tt_int_op(ctx_after.entry_count, OP_EQ, 1);
+  tt_u64_op(ctx_after.foo_count, OP_EQ, 1);
+
+ done:
+  ;
+}
+
+static void
+test_bug_free_counter(void *arg)
+{
+  (void)arg;
+
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("foo");
+  size_t count_before = tor_bug_get_count();
+
+  /* Verify expected state before free */
+  bug_tracking_ctx_t ctx_before = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx_before);
+  tt_int_op(ctx_before.entry_count, OP_EQ, 1);
+  tt_u64_op(ctx_before.foo_count, OP_EQ, 2);
+
+  tor_bug_free_counter();
+
+  /* Verify atomic was NOT reset */
+  tt_int_op(tor_bug_get_count(), OP_EQ, count_before);
+
+  /* Verify the sequential post-free path is safe: the mutex stays alive after
+   * free so the NULL guard in tor_bug_increment_count_ is reachable. This does
+   * not test concurrent access, but it does validate that the NULL guard on
+   * bug_counts is honored and per-function tracking stops cleanly. */
+  tor_bug_increment_count_("foo");
+  tt_int_op(tor_bug_get_count(), OP_EQ, count_before + 1);
+  bug_tracking_ctx_t ctx = {0, 0, 0};
+  tor_bug_for_each_count(collect_bug_count, &ctx);
+  tt_int_op(ctx.entry_count, OP_EQ, 0);
+
+ done:
+  ;
+}
+
+static void
+test_bug_metrics(void *arg)
+{
+  (void)arg;
+  const smartlist_t *stores = NULL;
+  metrics_store_t *store = NULL;
+  smartlist_t *entries = NULL;
+
+  /* Ensure a clean state */
+  tor_bug_reset_counter();
+
+  /* Add some bugs */
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("foo");
+  tor_bug_increment_count_("bar");
+
+  tt_assert(sys_logging.get_metrics);
+  stores = sys_logging.get_metrics();
+  tt_assert(stores);
+  tt_int_op(smartlist_len(stores), OP_EQ, 1);
+  store = smartlist_get(stores, 0);
+
+  /* Check the global total series */
+  entries = metrics_store_get_all(store, "tor_bug_reached_count");
+  tt_assert(entries);
+  tt_int_op(smartlist_len(entries), OP_EQ, 1);
+  tt_int_op(metrics_store_entry_get_value(smartlist_get(entries, 0)),
+            OP_EQ, 3);
+
+  /* Check the per-function series */
+  entries = metrics_store_get_all(store, "tor_bug_reached_function_count");
+  tt_assert(entries);
+  tt_int_op(smartlist_len(entries), OP_EQ, 2);
+
+  int found_foo = 0;
+  int found_bar = 0;
+
+  SMARTLIST_FOREACH_BEGIN(entries, metrics_store_entry_t *, entry) {
+    if (metrics_store_entry_has_label(entry, "function=\"foo\"")) {
+      tt_int_op(metrics_store_entry_get_value(entry), OP_EQ, 2);
+      found_foo = 1;
+    } else if (metrics_store_entry_has_label(entry, "function=\"bar\"")) {
+      tt_int_op(metrics_store_entry_get_value(entry), OP_EQ, 1);
+      found_bar = 1;
+    }
+  } SMARTLIST_FOREACH_END(entry);
+
+  tt_assert(found_foo);
+  tt_assert(found_bar);
+
+ done:
+  ;
+}
+
 struct testcase_t logging_tests[] = {
   { "sigsafe_err_fds", test_get_sigsafe_err_fds, TT_FORK, NULL, NULL },
   { "sigsafe_err", test_sigsafe_err, TT_FORK, NULL, NULL },
   { "ratelim", test_ratelim, 0, NULL, NULL },
+  { "bug_tracking", test_bug_tracking, TT_FORK, NULL, NULL },
+  { "bug_reset_counter", test_bug_reset_counter, TT_FORK, NULL, NULL },
+  { "bug_free_counter", test_bug_free_counter, TT_FORK, NULL, NULL },
+  { "bug_metrics", test_bug_metrics, TT_FORK, NULL, NULL },
   END_OF_TESTCASES
 };

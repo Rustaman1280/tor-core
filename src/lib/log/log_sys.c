@@ -31,6 +31,22 @@ subsys_logging_shutdown(void)
   escaped(NULL);
 }
 
+static void
+update_metrics_bug_counts(const bug_count_t *data, void *arg)
+{
+  (void)arg;
+  metrics_store_entry_t *sentry = metrics_store_add(
+      the_store,
+      METRICS_TYPE_COUNTER,
+      METRICS_NAME(bug_reached_function_count),
+      "Total number of BUG() and similar assertion reached, by function",
+      0, NULL);
+
+  metrics_store_entry_add_label(sentry,
+                                metrics_format_label("function", data->func));
+  metrics_store_entry_update(sentry, data->count);
+}
+
 static const smartlist_t *
 logging_metrics_get_stores(void)
 {
@@ -45,6 +61,8 @@ logging_metrics_get_stores(void)
       "Total number of BUG() and similar assertion reached",
       0, NULL);
   metrics_store_entry_update(sentry, tor_bug_get_count());
+
+  tor_bug_for_each_count(update_metrics_bug_counts, NULL);
 
   if (!stores_list) {
     stores_list = smartlist_new();

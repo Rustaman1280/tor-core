@@ -542,9 +542,11 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
 
   {
     // We'd like to say something like:
-    //    "?X25519MLKEM768:P-256:P-224"
-    // to mean that we prefer X25519MLKEM768 if it is present;
-    // but we do insist on the presence of  P-256 and P-224.
+    //
+    //    "?X25519MLKEM768 : ?X448 : P-384 : ?X5519 : P-256"
+    //
+    // to mean that we prefer X25519MLKEM768 or X448 if they are present;
+    // but that we do insist in P-384 and P-256.
     //
     // Unfortunately, we support back to OpenSSL 3.0, which did not provide
     // any syntax for saying "don't worry if this group isn't supported."
@@ -559,9 +561,11 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
     } group_lists[] = {
 #if defined(LIBRESSL_VERSION_NUMBER)
       // LibreSSL only supports the old-style, ':'-separated syntax.
+      //
+      // It apparently lacks support for X448.
       {
         OPENSSL_V_SERIES(4,4,0),
-        "X25519MLKEM768:P-256:X25519:P-224"
+        "X25519MLKEM768:P-384:P-256:X25519"
       },
 #endif
       // We do use the ? syntax here, since every version of OpenSSL
@@ -570,19 +574,16 @@ tor_tls_context_new(crypto_pk_t *identity, unsigned int key_lifetime,
       //   '*' indicates that the client should send these keyshares.
       //   "/" separates tuples of groups that are "comparably secure".
       //
-      // Note that we tell the client to send a P-256 keyshare, since until
-      // this commit, our servers didn't accept X25519.
-      //
       // Also note that until the upstream LibreSSL bug from tor#41134 gets
       // fixed, the order of groups common between each preference list must
       // be the same. We can't prefer P-256 in one, and X25519 in another.
       {
         OPENSSL_V_SERIES(3,5,0),
-        "?*X25519MLKEM768 / ?SecP256r1MLKEM768 / *P-256:?X25519:?P-224"
+        "?*X25519MLKEM768 / ?SecP256r1MLKEM768 / X448:P-384:P-256:?X25519"
       },
-      { OPENSSL_V_SERIES(3,5,0), "P-256:?X25519:?P-224" },
-      { 0, "P-256:X25519:P-224" },
-      { 0, "P-256:P-224" },
+      { OPENSSL_V_SERIES(3,5,0), "X448:P-384:?X25519:P-256" },
+      { 0, "X448:P-384:P-256:X25519" },
+      { 0, "P-384:P-256" },
     };
     bool success = false;
 #ifdef LIBRESSL_VERSION_NUMBER

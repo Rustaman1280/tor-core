@@ -1,0 +1,8 @@
+  o Minor bugfixes (process security):
+    - Fix a regression that had broken the DisableDebuggerAttachment
+      feature. The goal of the feature is to isolate your Tor process
+      better from other parts of the local system, so you can't attach
+      to it with ptrace, it won't leave core files behind, etc. This
+      feature is (and continues to be) on by default, so advanced users
+      may notice interruptions to their workflows. Fixes bug 41522;
+      bugfix on 0.3.5.1-alpha.

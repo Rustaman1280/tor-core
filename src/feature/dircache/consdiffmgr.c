@@ -498,7 +498,7 @@ static int32_t
 get_max_age_to_cache(void)
 {
   const int32_t DEFAULT_MAX_AGE_TO_CACHE = 8192;
-  const int32_t MIN_MAX_AGE_TO_CACHE = 0;
+  const int32_t MIN_MAX_AGE_TO_CACHE = 3;
   const int32_t MAX_MAX_AGE_TO_CACHE = 8192;
   const char MAX_AGE_TO_CACHE_NAME[] = "max-consensus-age-to-cache-for-diff";
 

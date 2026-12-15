@@ -1,0 +1,5 @@
+  o Minor bugfixes (directory mirrors):
+    - Make the minimum value for the max-consensus-age-to-cache-for-diff
+      consensus param be 3 hours rather than 0 hours, to prevent the edge
+      case where directory mirrors or bridges decide they can't serve the
+      consensus they just got. Fixes bug 41532; bugfix on 0.3.1.1-alpha.

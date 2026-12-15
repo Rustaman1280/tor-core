@@ -1324,7 +1324,8 @@ circuit_note_clock_jumped(int64_t seconds_elapsed, bool was_idle)
  */
 int
 circuit_finish_handshake(origin_circuit_t *circ,
-                         const created_cell_t *reply)
+                         const created_cell_t *reply,
+                         const crypt_path_t *layer_hint)
 {
   char keys[MAX_RELAY_KEY_MATERIAL_LEN];
   crypt_path_t *hop;
@@ -1335,14 +1336,23 @@ circuit_finish_handshake(origin_circuit_t *circ,
     return rv;
   }
 
+  /* Find the first non-open hop in our cpath. */
   if (circ->cpath->state == CPATH_STATE_AWAITING_KEYS) {
     hop = circ->cpath;
   } else {
     hop = cpath_get_next_non_open_hop(circ->cpath);
     if (!hop) { /* got an extended when we're all done? */
-      log_warn(LD_PROTOCOL,"got extended when circ already built? Closing.");
+      log_fn(LOG_PROTOCOL_WARN, LD_PROTOCOL,
+             "got created/extended when circ already built? Closing.");
       return - END_CIRC_REASON_TORPROTOCOL;
     }
+  }
+  if (hop != layer_hint) {
+    /* our first non-open hop in the circuit is not the one that sent
+     * us this cell! */
+    log_fn(LOG_PROTOCOL_WARN, LD_PROTOCOL,
+           "Got created/extended from unexpected hop. Closing.");
+    return - END_CIRC_REASON_TORPROTOCOL;
   }
   tor_assert(hop->state == CPATH_STATE_AWAITING_KEYS);
 
@@ -1393,6 +1403,9 @@ circuit_finish_handshake(origin_circuit_t *circ,
          * don't seem able to do it, so there is some magic way that hops can
          * still get added. Perhaps some cases of circuit pre-build that change
          * purpose? */
+        /* Hint for the future reader: this happens normally for vanguard-lite
+         * onion service related circuits. It says 'exit' below but nothing
+         * here uses CC_PATH_ONION. */
         log_info(LD_CIRC,
                    "Unexpected path length %d for exit circuit %d, purpose %d",
                     circ_len, circ->global_identifier,

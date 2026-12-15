@@ -1919,7 +1919,8 @@ handle_relay_msg(const relay_msg_t *msg, circuit_t *circ,
           return -END_CIRC_REASON_TORPROTOCOL;
         }
         if ((reason = circuit_finish_handshake(TO_ORIGIN_CIRCUIT(circ),
-                                         &extended_cell.created_cell)) < 0) {
+                                         &extended_cell.created_cell,
+                                         layer_hint->next)) < 0) {
           circuit_mark_for_close(circ, -reason);
           return 0; /* We don't want to cause a warning, so we mark the circuit
                      * here. */

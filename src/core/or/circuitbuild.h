@@ -39,7 +39,8 @@ int circuit_send_next_onion_skin(origin_circuit_t *circ);
 void circuit_note_clock_jumped(int64_t seconds_elapsed, bool was_idle);
 struct created_cell_t;
 int circuit_finish_handshake(origin_circuit_t *circ,
-                             const struct created_cell_t *created_cell);
+                             const struct created_cell_t *created_cell,
+                             const crypt_path_t *layer_hint);
 int circuit_truncated(origin_circuit_t *circ, int reason);
 MOCK_DECL(int, circuit_all_predicted_ports_handled, (time_t now,
                                                      int *need_uptime,

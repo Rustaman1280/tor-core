@@ -1450,7 +1450,7 @@ test_circuitstats_bootstrap_probe_retry(void *arg)
   reply.handshake_len = CREATED_FAST_LEN;
   tt_int_op(fast_server_handshake(probe_create.onionskin, reply.reply,
                                   keys, sizeof(keys)), OP_EQ, 0);
-  tt_int_op(circuit_finish_handshake(probe, &reply), OP_EQ, 0);
+  tt_int_op(circuit_finish_handshake(probe, &reply, probe->cpath), OP_EQ, 0);
   tt_int_op(circuit_send_next_onion_skin(probe), OP_EQ, 0);
   tt_assert(probe->base_.marked_for_close);
   tt_assert(!ENTRY_TO_CONN(request)->marked_for_close);
@@ -1958,11 +1958,11 @@ test_circuitstats_firsthop_progress(void *arg)
   invalid = reply;
   invalid.reply[DIGEST_LEN] ^= 1;
   setup_full_capture_of_logs(LOG_WARN);
-  tt_int_op(circuit_finish_handshake(circ, &invalid), OP_LT, 0);
+  tt_int_op(circuit_finish_handshake(circ, &invalid, circ->cpath), OP_LT, 0);
   expect_log_msg_containing("onion_skin_client_handshake failed");
   teardown_capture_of_logs();
   tt_u64_op(channel.first_hop_success_count, OP_EQ, 7);
-  tt_int_op(circuit_finish_handshake(circ, &reply), OP_EQ, 0);
+  tt_int_op(circuit_finish_handshake(circ, &reply, circ->cpath), OP_EQ, 0);
   tt_u64_op(channel.first_hop_success_count, OP_EQ, 8);
   tt_u64_op(other_channel.first_hop_success_count, OP_EQ, 0);
 
@@ -1976,7 +1976,7 @@ test_circuitstats_firsthop_progress(void *arg)
   hop->state = CPATH_STATE_AWAITING_KEYS;
   tt_int_op(fast_server_handshake(cbt_last_create.onionskin, reply.reply,
                                   keys, sizeof(keys)), OP_EQ, 0);
-  tt_int_op(circuit_finish_handshake(circ, &reply), OP_EQ, 0);
+  tt_int_op(circuit_finish_handshake(circ, &reply, hop), OP_EQ, 0);
   tt_u64_op(channel.first_hop_success_count, OP_EQ, 8);
   circ->base_.n_chan = NULL;
   circuit_free_(TO_CIRCUIT(circ));
@@ -1987,7 +1987,7 @@ test_circuitstats_firsthop_progress(void *arg)
   tt_u64_op(circ->first_hop_success_count_at_create, OP_EQ, 0);
   tt_int_op(fast_server_handshake(cbt_last_create.onionskin, reply.reply,
                                   keys, sizeof(keys)), OP_EQ, 0);
-  tt_int_op(circuit_finish_handshake(circ, &reply), OP_EQ, 0);
+  tt_int_op(circuit_finish_handshake(circ, &reply, circ->cpath), OP_EQ, 0);
   tt_u64_op(other_channel.first_hop_success_count, OP_EQ, 1);
   tt_u64_op(channel.first_hop_success_count, OP_EQ, 8);
  done:
@@ -2050,7 +2050,8 @@ test_circuitstats_channel_progress_lifecycle(void *arg)
   reply.handshake_len = CREATED_FAST_LEN;
   tt_int_op(fast_server_handshake(cbt_last_create.onionskin, reply.reply,
                                   keys, sizeof(keys)), OP_EQ, 0);
-  tt_int_op(circuit_finish_handshake(successful, &reply), OP_EQ, 0);
+  tt_int_op(circuit_finish_handshake(successful, &reply,
+                                     successful->cpath), OP_EQ, 0);
   successful->base_.state = CIRCUIT_STATE_OPEN;
   tt_u64_op(channel.first_hop_success_count, OP_EQ, 1);
 

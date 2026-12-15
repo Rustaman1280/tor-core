@@ -444,7 +444,8 @@ command_process_created_cell(cell_t *cell, channel_t *chan)
     int err_reason = 0;
     log_debug(LD_OR,"at OP. Finishing handshake.");
     if ((err_reason = circuit_finish_handshake(origin_circ,
-                                        &extended_cell.created_cell)) < 0) {
+                                        &extended_cell.created_cell,
+                                        origin_circ->cpath)) < 0) {
       circuit_mark_for_close(circ, -err_reason);
       return;
     }

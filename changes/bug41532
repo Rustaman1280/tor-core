@@ -3,3 +3,6 @@
       consensus param be 3 hours rather than 0 hours, to prevent the edge
       case where directory mirrors or bridges decide they can't serve the
       consensus they just got. Fixes bug 41532; bugfix on 0.3.1.1-alpha.
+    - If the user set the MaxConsensusAgeForDiffs torrc option too high,
+      we would incorrectly cap it at a dangerously low value. Fixes bug
+      41533; bugfix on 0.3.1.1-alpha.

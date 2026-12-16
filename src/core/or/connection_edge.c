@@ -4289,7 +4289,10 @@ connection_exit_begin_conn(const relay_msg_t *msg, circuit_t *circ)
     return 0;
   }
 
-  if (! options->IPv6Exit) {
+  /* Check if their IPv6 request is compatible with our IPv6 config -- but
+   * only if it's an exit stream. */
+  if (circ->purpose != CIRCUIT_PURPOSE_S_REND_JOINED &&
+      ! options->IPv6Exit) {
     /* I don't care if you prefer IPv6; I can't give you any. */
     bcell.flags &= ~BEGIN_FLAG_IPV6_PREFERRED;
     /* If you don't want IPv4, I can't help. */

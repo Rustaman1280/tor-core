@@ -1,0 +1,7 @@
+  o Minor features (resource usage, directory protocol):
+    - Add a new "UseLZMA" boolean option (default: 1). When set to 0, Tor
+      behaves as if it had been built without liblzma: it will not offer,
+      accept, or produce LZMA-compressed ("x-tor-lzma") directory documents,
+      and will not allocate the large LZMA encoder/decoder states (tens of
+      MiB each). This can greatly reduce memory usage on low-memory servers
+      that would otherwise risk being OOM-killed. Closes ticket 41176.

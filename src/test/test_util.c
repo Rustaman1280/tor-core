@@ -25,6 +25,8 @@
 #include "lib/process/process_win32.h"
 #include "test/log_test_helpers.h"
 #include "lib/compress/compress.h"
+#include "lib/compress/compress_lzma.h"
+#include "lib/compress/compress_zlib.h"
 #include "lib/compress/compress_zstd.h"
 #include "lib/encoding/keyval.h"
 #include "lib/fdio/fdio.h"
@@ -2750,6 +2752,40 @@ test_util_compress(void *arg)
     test_util_compress_stream_impl(method, level);
   }
  done:
+  ;
+}
+
+/** Test that the runtime LZMA kill-switch (UseLZMA) toggles whether LZMA
+ * is reported as supported. */
+static void
+test_util_compress_lzma_toggle(void *arg)
+{
+  (void)arg;
+
+  if (! tor_lzma_method_supported()) {
+    tt_skip(); // Built without liblzma; nothing to toggle.
+  }
+
+  const unsigned lzma_bit = (1u << LZMA_METHOD);
+
+  tor_compress_set_lzma_enabled(1);
+  tt_int_op(tor_compress_supports_method(LZMA_METHOD), OP_EQ, 1);
+  tt_assert(tor_compress_get_supported_method_bitmask() & lzma_bit);
+
+  tor_compress_set_lzma_enabled(0);
+  tt_int_op(tor_compress_supports_method(LZMA_METHOD), OP_EQ, 0);
+  tt_assert(! (tor_compress_get_supported_method_bitmask() & lzma_bit));
+  // Other methods must be unaffected.
+  tt_int_op(tor_compress_supports_method(ZLIB_METHOD), OP_EQ,
+            tor_zlib_method_supported());
+  tt_assert(tor_compress_get_supported_method_bitmask() & (1u << ZLIB_METHOD));
+
+  // Restore the default.
+  tor_compress_set_lzma_enabled(1);
+  tt_int_op(tor_compress_supports_method(LZMA_METHOD), OP_EQ, 1);
+  tt_assert(tor_compress_get_supported_method_bitmask() & lzma_bit);
+ done:
+  tor_compress_set_lzma_enabled(1);
   ;
 }
 
@@ -7051,6 +7087,7 @@ struct testcase_t util_tests[] = {
   COMPRESS(zstd, "x-zstd"),
   COMPRESS(zstd_nostatic, "x-zstd:nostatic"),
   COMPRESS(none, "identity"),
+  UTIL_TEST(compress_lzma_toggle, 0),
   COMPRESS_CONCAT(zlib, "deflate"),
   COMPRESS_CONCAT(gzip, "gzip"),
   COMPRESS_CONCAT(lzma, "x-tor-lzma"),

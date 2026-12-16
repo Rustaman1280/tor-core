@@ -789,6 +789,16 @@ handle_control_extendcircuit(control_connection_t *conn,
     goto done;
   }
 
+  /* Avoid letting ourselves get into the awkward spot where there's a
+   * pair of circuits confluxed together and our user extends just one
+   * of them. */
+  if (!zero_circ &&
+      (TO_CIRCUIT(circ)->conflux ||
+       TO_CIRCUIT(circ)->conflux_pending_nonce)) {
+    control_write_endreply(conn, 551, "Can't extendcircuit a conflux circ.");
+    goto done;
+  }
+
   smartlist_split_string(router_nicknames, path_str, ",", 0, 0);
 
   nodes = smartlist_new();
@@ -825,7 +835,7 @@ handle_control_extendcircuit(control_connection_t *conn,
   SMARTLIST_FOREACH(nodes, const node_t *, node,
   {
     /* We treat every hop as an exit to try to negotiate congestion
-     * control, because we have no idea which hop the controller wil
+     * control, because we have no idea which hop the controller will
      * try to use for streams and when */
     extend_info_t *info = extend_info_from_node(node, first_node, true);
     if (!info) {
@@ -915,6 +925,24 @@ handle_control_setcircuitpurpose(control_connection_t *conn,
                               purp->value);
       goto done;
     }
+  }
+
+  /* A conflux leg (linked or pending) is owned by the conflux subsystem,
+   * and changing its purpose while leaving the conflux objects attached
+   * will set ourselves up for surprise asserts. If you need to
+   * setcircuitpurpose from a conflux-related circuit, let us know the
+   * use case and somebody will need to handle it better. Until then, we
+   * just disallow it.
+   *
+   * Note that you can't setcircuitpurpose *to* a conflux circuit here,
+   * since the only available purposes are 'general' and 'controller', i.e.
+   * nobody has yet implemented support for moving to a conflux purpose.
+   *
+   * Use the same checks as in circuit_describe_status_for_controller(). */
+  if (TO_CIRCUIT(circ)->conflux || TO_CIRCUIT(circ)->conflux_pending_nonce) {
+    control_write_endreply(conn, 551,
+                           "Cannot change the purpose of a conflux circuit");
+    goto done;
   }
 
   circuit_change_purpose(TO_CIRCUIT(circ), new_purpose);

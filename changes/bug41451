@@ -1,0 +1,8 @@
+  o Minor bugfixes (conflux, control port):
+    - Refuse SETCIRCUITPURPOSE and EXTENDCIRCUIT on a conflux circuit
+      (linked or pending). Changing the purpose on the last leg of
+      a linked set left the conflux object attached to a non-conflux
+      circuit and triggered an abort in linked_circuit_free() when that
+      circuit was eventually freed. Adding new hops to an existing conflux
+      circuit leg is probably not wise to allow either. Fixes bug 41451;
+      bugfix on 0.4.8.1-alpha.

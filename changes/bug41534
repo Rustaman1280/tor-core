@@ -1,0 +1,7 @@
+  o Minor bugfixes (onion services):
+    - Onion services used to send back an end cell in response to a
+      nonstandard begin cell, but only when the IPv6Exit torrc option
+      is at its default 0. That allowed a remote one-bit probe about
+      whether they had changed that config option. Now all onion services
+      should uniformly allow those cells, letting them blend with future
+      Arti-based onion services. Fixes bug 41534; bugfix on 0.2.4.7-alpha.

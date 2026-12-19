@@ -1565,6 +1565,9 @@ handle_control_hspost(control_connection_t *conn,
       send_control_done(conn);
     }
     goto done;
+  } else { /* they didn't give us an onion address, and in v3 we need it */
+    control_write_endreply(conn, 512, "hspost with v3 needs an HSADDRESS arg");
+    goto done;
   }
 
  done:

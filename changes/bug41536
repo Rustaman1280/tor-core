@@ -1,0 +1,4 @@
+  o Minor bugfixes (controller):
+    - Reply with an error, rather than never answering, if an HSPOST
+      controller command leaves out the HSADDRESS argument. Fixes bug
+      41536; bugfix on 0.4.5.11.

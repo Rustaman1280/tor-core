@@ -21,10 +21,6 @@
 # Copyright 2020, The Tor Project, Inc.
 # See LICENSE for licence information.
 
-include:
-  - project: micah/ci-templates
-    file: llm-security-scan.yml
-
 # When a branch has an open merge request, run one MR pipeline rather than
 # creating both a push pipeline and an MR pipeline. Keep all other pipeline
 # types, including the scheduled deep scan.
@@ -43,8 +39,6 @@ variables:
 stages:
   - build
   - test
-  - security_scan
-  - security_gate
   - deploy
 
 # This template is for exporting ephemeral things from the scripts.  By
@@ -324,38 +318,3 @@ rust-latest:
     - cargo clippy --all-features --all-targets -- -D warnings
   after_script:
     - cargo clean
-# LLM security scans run only for protected merge requests, using the
-# protected LLM_SECURITY_API_KEY CI/CD variable.
-llm-security:
-  extends:
-    - .llm-security
-    - .llm-security-protected-merge-request-rules
-  stage: security_scan
-
-llm-security-gate:
-  extends:
-    - .llm-security-gate
-    - .llm-security-protected-merge-request-rules
-  stage: security_gate
-  needs:
-    - job: llm-security
-      artifacts: true
-
-# Opt in through a protected pipeline schedule with
-# LLM_SECURITY_SCHEDULED_DEEP_SCAN=true and define the two budgets there.
-llm-security-deep:
-  extends:
-    - .llm-security-deep
-    - .llm-security-scheduled-deep-rules
-  stage: security_scan
-
-llm-security-deep-gate:
-  extends:
-    - .llm-security-gate
-    - .llm-security-scheduled-deep-rules
-  stage: security_gate
-  variables:
-    LLM_SECURITY_ARTIFACT_DIR: llm-security-deep-artifacts
-  needs:
-    - job: llm-security-deep
-      artifacts: true

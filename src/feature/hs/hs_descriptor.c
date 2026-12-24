@@ -2974,9 +2974,15 @@ hs_descriptor_free_(hs_descriptor_t *desc)
 size_t
 hs_desc_plaintext_obj_size(const hs_desc_plaintext_data_t *data)
 {
+  size_t cert_encoded_len = 0;
   tor_assert(data);
+  /* The parsed certificate keeps a copy of its whole encoding, so be sure
+   * to count that too. */
+  if (data->signing_key_cert) {
+    cert_encoded_len = data->signing_key_cert->encoded_len;
+  }
   return (sizeof(*data) + sizeof(*data->signing_key_cert) +
-          data->superencrypted_blob_size);
+          cert_encoded_len + data->superencrypted_blob_size);
 }
 
 /** Return the size in bytes of the given encrypted data object. Used by OOM

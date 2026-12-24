@@ -1,0 +1,7 @@
+  o Minor bugfixes (onion services):
+    - When counting how much memory an onion service descriptor (hsdesc)
+      is using, also count the copy of the "descriptor-signing-key"
+      certificate that we keep in memory. By more accurately tracking
+      memory usage, the out-of-memory (OOM) system can make better
+      choices about which hsdescs to discard. Fixes bug 41538; bugfix
+      on 0.3.0.1-alpha.

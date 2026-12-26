@@ -1,0 +1,2 @@
+o Major Bugfix (threading)
+  - Fix a race condition where the main thread can proceed with freeing resources before every worker thread exits, causing free'd memory to be used again when tor is restarted. Fixes crashes on Android & in other contexts where tor is embedded as a library that can be invoked multiple times. Fixes bug 41537 and 41148; bugfix on 0.4.8.17 and 0.4.9.3-alpha
